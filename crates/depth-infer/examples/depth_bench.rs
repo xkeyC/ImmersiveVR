@@ -16,11 +16,14 @@ use std::{
 
 #[derive(Parser)]
 struct Args {
-    /// Directory with dav2s_{W}x{H}_{fp16,fp32}.onnx.
+    /// Directory with `{model_prefix}_{W}x{H}_{fp16,fp32}.onnx`.
     #[arg(long, default_value = "models/depth")]
     models: PathBuf,
+    /// Depth model prefix (`pico` or `dav2s`).
+    #[arg(long, default_value = "pico")]
+    depth_model: String,
     /// Model input size, WxH.
-    #[arg(long, default_value = "518x294")]
+    #[arg(long, default_value = "770x434")]
     size: String,
     /// One graph for every provider instead of --models/--size.
     #[arg(long)]
@@ -66,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let models = match &args.model {
         Some(path) => ModelFiles::single(path),
-        None => ModelFiles::in_dir(&args.models, width, height)?,
+        None => ModelFiles::in_dir_with_prefix(&args.models, &args.depth_model, width, height)?,
     };
     let mut config = EngineConfig::new(models);
     config.providers = Provider::parse_list(&args.providers)?;

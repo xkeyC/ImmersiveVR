@@ -27,10 +27,13 @@ use crate::{
     capture::{CapturedFrame, LatestFrame},
     codec::Codec,
     encoder::{Chunk, Encoder, EncoderConfig, FrameMeta},
-    gpu::{Gpu, GpuFrame, GpuImage},
+    gpu::{Gpu, GpuDisparity, GpuFrame, GpuImage},
 };
 use anyhow::{Context as _, Result};
-use depth_infer::{DepthEngine, DepthNormalizer, NormalizerConfig, StereoEngine, StereoFields};
+use depth_infer::{
+    DepthEngine, DepthNormalizer, NormalizerConfig, PicoDepthConverter, PicoDepthStats,
+    PicoMetricConfig, StereoEngine, StereoFields,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
@@ -311,9 +314,18 @@ struct Picture {
     captured: Instant,
 }
 
-/// mlbw fields for one depth map and what they were made with.
+enum StereoData {
+    Iw3(StereoFields),
+    Pico {
+        disparity: Arc<GpuDisparity>,
+        divergence: f32,
+        zero_plane: f32,
+    },
+}
+
+/// Stereo geometry for one depth map and what it was made with.
 struct Fields {
-    data: StereoFields,
+    data: StereoData,
     meta: FrameMeta,
     /// Made for a settings change (the picture did not change): render it now
     /// rather than waiting for the next picture.
@@ -380,14 +392,17 @@ const SCENE_CUT: f32 = 40.0;
 #[derive(Default)]
 struct DepthSlot {
     depth: Option<Arc<Vec<f32>>>,
+    pico_stats: Option<PicoDepthStats>,
     serial: u64,
 }
 
 /// Depth and normalization for each new picture, on its own thread so the
-/// next picture's depth overlaps this one's mlbw fields.
+/// next picture's depth overlaps this one's stereo stage.
 struct DepthStage {
     stop: Arc<std::sync::atomic::AtomicBool>,
     engine: DepthEngine,
+    /// True when using Pico metric depth + 3D mesh stereo (`stereo` is empty).
+    pico_stereo: bool,
     /// Model-sized BGRA frames, newest only (the sender drops when full).
     inputs: mpsc::Receiver<Vec<u8>>,
     slot: Arc<(Mutex<DepthSlot>, Condvar)>,
@@ -396,8 +411,10 @@ struct DepthStage {
 impl DepthStage {
     fn run(mut self) -> Result<()> {
         let mut previous_input: Vec<u8> = Vec::new();
-        let mut depth_map = vec![0u8; self.engine.width() * self.engine.height()];
+        let pixels = self.engine.width() * self.engine.height();
+        let mut depth_map = vec![0u8; pixels];
         let mut normalizer = DepthNormalizer::new(NormalizerConfig::default())?;
+        let mut pico_converter = PicoDepthConverter::new(PicoMetricConfig::default())?;
         let (mut runs, mut cuts, mut time) = (0u64, 0u64, Duration::ZERO);
         let mut report = Instant::now();
         loop {
@@ -409,16 +426,27 @@ impl DepthStage {
                     let started = Instant::now();
                     if is_scene_cut(&previous_input, &input) {
                         normalizer.reset();
+                        pico_converter.reset();
+                        self.engine.reset_state()?;
                         cuts += 1;
                     }
                     let depth = self.engine.infer(&input)?;
-                    normalizer.normalize(depth, &mut depth_map)?;
-                    let depth01: Vec<f32> =
-                        normalizer.smoothed().iter().map(|v| v / 255.0).collect();
+                    let (depth01, pico_stats) = if self.pico_stereo {
+                        let mut metric_inv_z = vec![0.0f32; pixels];
+                        let stats = pico_converter.convert(depth, &mut metric_inv_z)?;
+                        (metric_inv_z, Some(stats))
+                    } else {
+                        normalizer.normalize(depth, &mut depth_map)?;
+                        (
+                            normalizer.smoothed().iter().map(|v| v / 255.0).collect(),
+                            None,
+                        )
+                    };
                     previous_input = input;
                     let (slot, changed) = &*self.slot;
                     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
                     slot.depth = Some(Arc::new(depth01));
+                    slot.pico_stats = pico_stats;
                     slot.serial += 1;
                     changed.notify_one();
                     drop(slot);
@@ -442,11 +470,13 @@ impl DepthStage {
     }
 }
 
-/// mlbw fields for each new depth map, and again with the last one when the
-/// stereo settings change.
+/// Stereo geometry for each new depth map (either Pico GPU disparity upload or
+/// iw3 mlbw_l2 fields), and again when stereo settings change.
 struct FieldsStage {
     stop: Arc<std::sync::atomic::AtomicBool>,
     stereo: Vec<StereoEngine>,
+    gpu: Arc<Gpu>,
+    model_size: (usize, usize),
     controls: Arc<Controls>,
     slot: Arc<(Mutex<DepthSlot>, Condvar)>,
     shared: Arc<Shared>,
@@ -454,8 +484,12 @@ struct FieldsStage {
 
 impl FieldsStage {
     fn run(mut self) -> Result<()> {
+        let stream = self.gpu.stream()?;
         let (mut seen, mut fields_version) = (0, None);
         let mut depth: Option<Arc<Vec<f32>>> = None;
+        let mut pico_stats: Option<PicoDepthStats> = None;
+        let mut last_disp: Option<Arc<GpuDisparity>> = None;
+        let mut disp_pool: Vec<Arc<GpuDisparity>> = Vec::new();
         let (mut runs, mut time) = (0u64, Duration::ZERO);
         let mut report = Instant::now();
         loop {
@@ -473,6 +507,7 @@ impl FieldsStage {
                 seen = slot.serial;
                 if new {
                     depth = slot.depth.clone();
+                    pico_stats = slot.pico_stats;
                 }
                 new
             };
@@ -482,12 +517,43 @@ impl FieldsStage {
                 .filter(|_| new_depth || fields_version != Some(version))
             {
                 let started = Instant::now();
-                let level = stereo_level(settings.divergence, self.stereo.len());
-                let data = self.stereo[level].infer_fields(
-                    depth,
-                    settings.divergence,
-                    settings.convergence,
-                )?;
+                let data = if self.stereo.is_empty() {
+                    let disparity = if new_depth || last_disp.is_none() {
+                        let free = match disp_pool.iter().position(|d| Arc::strong_count(d) == 1) {
+                            Some(idx) => idx,
+                            None => {
+                                disp_pool.push(Arc::new(GpuDisparity::new(
+                                    &stream,
+                                    self.model_size.0,
+                                    self.model_size.1,
+                                )?));
+                                disp_pool.len() - 1
+                            }
+                        };
+                        let buf = Arc::get_mut(&mut disp_pool[free]).expect("held only here");
+                        buf.upload(&stream, depth)?;
+                        let uploaded = disp_pool[free].clone();
+                        last_disp = Some(uploaded.clone());
+                        uploaded
+                    } else {
+                        last_disp.clone().expect("checked above")
+                    };
+                    let zero_plane = pico_stats
+                        .unwrap_or(PicoDepthStats { screen_plane: 0.85 })
+                        .zero_plane(settings.convergence);
+                    StereoData::Pico {
+                        disparity,
+                        divergence: settings.divergence,
+                        zero_plane,
+                    }
+                } else {
+                    let level = stereo_level(settings.divergence, self.stereo.len());
+                    StereoData::Iw3(self.stereo[level].infer_fields(
+                        depth,
+                        settings.divergence,
+                        settings.convergence,
+                    )?)
+                };
                 let fields = Arc::new(Fields {
                     data,
                     meta: FrameMeta {
@@ -605,14 +671,29 @@ impl Render {
                             }
                         };
                         let eyes = Arc::get_mut(&mut eye_buffers[free]).expect("held only here");
-                        self.gpu.warp_eyes(
-                            &stream,
-                            &picture.image,
-                            &fields.data,
-                            self.delta_scale,
-                            &mut eyes.left,
-                            &mut eyes.right,
-                        )?;
+                        match &fields.data {
+                            StereoData::Iw3(iw3) => self.gpu.warp_eyes(
+                                &stream,
+                                &picture.image,
+                                iw3,
+                                self.delta_scale,
+                                &mut eyes.left,
+                                &mut eyes.right,
+                            )?,
+                            StereoData::Pico {
+                                disparity,
+                                divergence,
+                                zero_plane,
+                            } => self.gpu.pico_warp_eyes(
+                                &stream,
+                                &picture.image,
+                                disparity,
+                                *divergence,
+                                *zero_plane,
+                                &mut eyes.left,
+                                &mut eyes.right,
+                            )?,
+                        }
                         eyes.meta = fields.meta;
                         eyes.captured = picture.captured;
                         output.publish(eye_buffers[free].clone());
@@ -644,13 +725,27 @@ impl Render {
                         }
                     };
                     let frame = Arc::get_mut(&mut buffers[free]).expect("held only here");
-                    self.gpu.warp(
-                        &stream,
-                        &picture.image,
-                        &fields.data,
-                        self.delta_scale,
-                        frame,
-                    )?;
+                    match &fields.data {
+                        StereoData::Iw3(iw3) => self.gpu.warp(
+                            &stream,
+                            &picture.image,
+                            iw3,
+                            self.delta_scale,
+                            frame,
+                        )?,
+                        StereoData::Pico {
+                            disparity,
+                            divergence,
+                            zero_plane,
+                        } => self.gpu.pico_warp_nv12(
+                            &stream,
+                            &picture.image,
+                            disparity,
+                            *divergence,
+                            *zero_plane,
+                            frame,
+                        )?,
+                    }
                     let rendered = Arc::new(Rendered {
                         width,
                         height,
@@ -978,15 +1073,19 @@ impl Pipeline {
             },
             frame_interval: Duration::from_secs_f64(1.0 / fps as f64),
         };
+        let pico_stereo = stereo.is_empty();
         let depth_stage = DepthStage {
             stop: stop.clone(),
             engine,
+            pico_stereo,
             inputs: inputs_rx,
             slot: depth_slot.clone(),
         };
         let fields_stage = FieldsStage {
             stop: stop.clone(),
             stereo,
+            gpu: gpu.clone(),
+            model_size,
             controls: controls.clone(),
             slot: depth_slot,
             shared: shared.clone(),

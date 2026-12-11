@@ -6,7 +6,19 @@
 //! in System32, so [`init_runtime`] always loads an explicit path.
 
 use crate::{Error, Result};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
+static ENVIRONMENT: OnceLock<ort::environment::Environment> = OnceLock::new();
+static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn environment() -> Result<&'static ort::environment::Environment> {
+    ENVIRONMENT.get().ok_or_else(|| {
+        Error::Runtime("ONNX Runtime not initialized: call depth_infer::init_runtime first".into())
+    })
+}
 
 #[cfg(windows)]
 const DYLIB_NAME: &str = "onnxruntime.dll";
@@ -31,6 +43,15 @@ pub struct RuntimeOptions {
 /// [`crate::DepthEngine`]; returns the library path that was loaded.
 pub fn init_runtime(options: &RuntimeOptions) -> Result<PathBuf> {
     let dylib = resolve_dylib(options.dylib.as_deref())?;
+    // Serialize initialization across threads (including PATH / DLL dir setup):
+    // in ort 2.0.0-rc.15, `EnvironmentBuilder::build()` stores a Weak ref in
+    // `ort`'s process-wide `CURRENT_ENV` OnceLock, so racing two `build()` calls
+    // would drop the winning Weak's Arc and break `Tensor::copy_into()`.
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if ENVIRONMENT.get().is_some() {
+        tracing::warn!("ONNX Runtime environment already existed; its settings are kept");
+        return Ok(dylib);
+    }
     let mut dirs = options.library_dirs.clone();
     if let Some(parent) = dylib.parent() {
         // The provider libraries sit beside onnxruntime itself.
@@ -38,13 +59,11 @@ pub fn init_runtime(options: &RuntimeOptions) -> Result<PathBuf> {
     }
     prepend_library_dirs(&dirs)?;
     tracing::info!(path = %dylib.display(), "loading ONNX Runtime");
-    let committed = ort::init_from(&dylib)
+    let env = ort::init_from(&dylib)
         .map_err(|error| Error::Runtime(format!("cannot load {}: {error}", dylib.display())))?
         .with_name("immersive-vr")
-        .commit();
-    if !committed {
-        tracing::warn!("ONNX Runtime environment already existed; its settings are kept");
-    }
+        .build()?;
+    let _ = ENVIRONMENT.set(env);
     Ok(dylib)
 }
 
@@ -137,10 +156,17 @@ fn add_dll_directory(dir: &Path) {
 /// first. cuDNN's own parts are loaded by cuDNN, by name.
 #[cfg(windows)]
 const PROVIDER_DEPENDENCIES: &[&str] = &[
+    // CUDA 13 (default for ORT 1.30+ GPU builds)
+    "cudart64_13.dll",
+    "cublasLt64_13.dll",
+    "cublas64_13.dll",
+    "cufft64_12.dll",
+    // CUDA 12 (legacy builds)
     "cudart64_12.dll",
     "cublasLt64_12.dll",
     "cublas64_12.dll",
     "cufft64_11.dll",
+    // cuDNN 9 & TensorRT 10
     "cudnn64_9.dll",
     "nvinfer_10.dll",
     "nvinfer_plugin_10.dll",

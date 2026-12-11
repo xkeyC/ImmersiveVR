@@ -12,6 +12,7 @@
 mod engine;
 mod error;
 mod normalize;
+mod pico_stereo;
 mod provider;
 mod runtime;
 mod stereo;
@@ -19,6 +20,7 @@ mod stereo;
 pub use engine::{DepthEngine, EngineConfig, ModelFiles, ProviderFailure};
 pub use error::{Error, Result};
 pub use normalize::{DepthNormalizer, NormalizerConfig};
+pub use pico_stereo::{PicoDepthConverter, PicoDepthStats, PicoMetricConfig};
 pub use provider::Provider;
 pub use runtime::{init_runtime, RuntimeOptions};
 pub use stereo::{DeviceFrame, StereoEngine, StereoFields, WarpEngine};

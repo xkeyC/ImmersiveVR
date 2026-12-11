@@ -1,43 +1,24 @@
-//! Desktop capture with Windows.Graphics.Capture, into GPU memory.
+//! Desktop capture into GPU memory (WGC + D3D11 interop on Windows;
+//! PipeWire ScreenCast portal / wlr-screencopy / X11 on Linux).
 //!
-//! WGC delivers a frame only when the screen changes, as a D3D11 texture.
-//! Each one is copied (on the GPU) into a texture registered with CUDA once,
-//! and from there into a [`GpuImage`] that replaces the previous one in a
-//! [`LatestFrame`] slot: the pipeline always takes the newest and never
-//! queues. Nothing crosses to host memory. Should the D3D11 / CUDA interop
-//! be unavailable, frames are read back and uploaded instead.
+//! Each captured frame lands in a [`GpuImage`] that replaces the previous one
+//! in a [`LatestFrame`] slot: the pipeline always takes the newest and never
+//! queues.
 
 use crate::gpu::{Gpu, GpuImage};
 use anyhow::{anyhow, bail, Context as _, Result};
 use cudarc::driver::{sys, CudaStream, DevicePtrMut};
 use std::{
-    ffi::c_void,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
 };
-use windows::{
-    core::Interface,
-    Win32::Graphics::{
-        Direct3D11::{
-            ID3D11Device, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
-            D3D11_USAGE_DEFAULT,
-        },
-        Dxgi::Common::DXGI_SAMPLE_DESC,
-    },
-};
-use windows_capture::{
-    capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
-    frame::Frame,
-    graphics_capture_api::InternalCaptureControl,
-    monitor::Monitor,
-    settings::{
-        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
-    },
-};
+
+#[cfg(target_os = "linux")]
+#[path = "capture_linux.rs"]
+mod linux;
 
 /// One captured frame, BGRA, on the GPU.
 pub struct CapturedFrame {
@@ -58,7 +39,7 @@ pub struct LatestFrame {
 }
 
 impl LatestFrame {
-    fn store(&self, image: Arc<GpuImage>, at: Instant) {
+    pub(crate) fn store(&self, image: Arc<GpuImage>, at: Instant) {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(CapturedFrame {
             image,
@@ -85,16 +66,16 @@ impl LatestFrame {
 
 /// Capture images to write into: one that nothing else holds any more is
 /// reused (the newest frame and the one the pipeline is scaling stay held).
-struct ImagePool {
-    stream: Arc<CudaStream>,
-    images: Vec<Arc<GpuImage>>,
+pub(crate) struct ImagePool {
+    pub(crate) stream: Arc<CudaStream>,
+    pub(crate) images: Vec<Arc<GpuImage>>,
 }
 
 /// More than the pipeline ever holds at once; past it a frame is dropped.
 const POOL_LIMIT: usize = 6;
 
 impl ImagePool {
-    fn new(gpu: &Gpu) -> Result<Self> {
+    pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
         Ok(Self {
             stream: gpu.stream()?,
             images: Vec::new(),
@@ -102,7 +83,7 @@ impl ImagePool {
     }
 
     /// A free image of `width x height`, or `None` if all are in use.
-    fn take(&mut self, width: usize, height: usize) -> Result<Option<usize>> {
+    pub(crate) fn take(&mut self, width: usize, height: usize) -> Result<Option<usize>> {
         if self
             .images
             .first()
@@ -126,30 +107,6 @@ impl ImagePool {
     }
 }
 
-/// `cuGraphicsD3D11RegisterResource`, which cudarc does not bind.
-pub type RegisterD3d11 =
-    unsafe extern "system" fn(*mut sys::CUgraphicsResource, *mut c_void, u32) -> sys::CUresult;
-
-/// `cuGraphicsD3D11RegisterResource`, loaded from the CUDA driver once.
-pub fn register_d3d11() -> Result<RegisterD3d11> {
-    static FUNCTION: OnceLock<std::result::Result<RegisterD3d11, String>> = OnceLock::new();
-    FUNCTION
-        .get_or_init(|| {
-            // SAFETY: nvcuda.dll is the CUDA driver; the symbol has this
-            // signature, and the library stays loaded for the process.
-            unsafe {
-                let library = libloading::Library::new("nvcuda.dll").map_err(|e| e.to_string())?;
-                let function = *library
-                    .get::<RegisterD3d11>(b"cuGraphicsD3D11RegisterResource\0")
-                    .map_err(|e| e.to_string())?;
-                std::mem::forget(library);
-                Ok(function)
-            }
-        })
-        .clone()
-        .map_err(|error| anyhow!("cuGraphicsD3D11RegisterResource: {error}"))
-}
-
 fn check(result: sys::CUresult, what: &str) -> Result<()> {
     if result == sys::CUresult::CUDA_SUCCESS {
         Ok(())
@@ -158,258 +115,327 @@ fn check(result: sys::CUresult, what: &str) -> Result<()> {
     }
 }
 
-/// A texture of ours on the capture's D3D11 device, registered with CUDA:
-/// each frame is copied into it on the GPU, then from it into CUDA memory.
-struct Interop {
-    texture: ID3D11Texture2D,
-    resource: sys::CUgraphicsResource,
-    width: usize,
-    height: usize,
-}
-
-// SAFETY: used only on the capture callback's thread after creation.
-unsafe impl Send for Interop {}
-
-impl Interop {
-    fn new(device: &ID3D11Device, frame: &ID3D11Texture2D, gpu: &Gpu) -> Result<Self> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: plain D3D11 calls on live interfaces.
-        unsafe { frame.GetDesc(&mut desc) };
-        let ours = D3D11_TEXTURE2D_DESC {
-            Width: desc.Width,
-            Height: desc.Height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: desc.Format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::{ffi::c_void, sync::OnceLock};
+    use windows::{
+        core::Interface,
+        Win32::Graphics::{
+            Direct3D11::{
+                ID3D11Device, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT,
             },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let mut texture = None;
-        // SAFETY: as above.
-        unsafe { device.CreateTexture2D(&ours, None, Some(&mut texture)) }
-            .context("interop texture")?;
-        let texture = texture.context("interop texture")?;
-        gpu.context()
-            .bind_to_thread()
-            .map_err(|error| anyhow!("CUDA context: {error:?}"))?;
-        let mut resource = std::ptr::null_mut();
-        // SAFETY: registers a live texture of this device, read only from CUDA.
-        unsafe {
-            check(
-                register_d3d11()?(&mut resource, texture.as_raw(), 0),
-                "registering the capture texture with CUDA",
-            )?;
-            check(
-                sys::cuGraphicsResourceSetMapFlags_v2(
-                    resource,
-                    sys::CUgraphicsMapResourceFlags::CU_GRAPHICS_MAP_RESOURCE_FLAGS_READ_ONLY
-                        as u32,
-                ),
-                "capture texture map flags",
-            )?;
-        }
-        Ok(Self {
-            texture,
-            resource,
-            width: desc.Width as usize,
-            height: desc.Height as usize,
-        })
+            Dxgi::Common::DXGI_SAMPLE_DESC,
+        },
+    };
+    use windows_capture::{
+        capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
+        frame::Frame,
+        graphics_capture_api::InternalCaptureControl,
+        monitor::Monitor,
+        settings::{
+            ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+            MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        },
+    };
+
+    /// `cuGraphicsD3D11RegisterResource`, which cudarc does not bind.
+    pub type RegisterD3d11 =
+        unsafe extern "system" fn(*mut sys::CUgraphicsResource, *mut c_void, u32) -> sys::CUresult;
+
+    /// `cuGraphicsD3D11RegisterResource`, loaded from the CUDA driver once.
+    pub fn register_d3d11() -> Result<RegisterD3d11> {
+        static FUNCTION: OnceLock<std::result::Result<RegisterD3d11, String>> = OnceLock::new();
+        FUNCTION
+            .get_or_init(|| {
+                // SAFETY: nvcuda.dll is the CUDA driver; the symbol has this
+                // signature, and the library stays loaded for the process.
+                unsafe {
+                    let library =
+                        libloading::Library::new("nvcuda.dll").map_err(|e| e.to_string())?;
+                    let function = *library
+                        .get::<RegisterD3d11>(b"cuGraphicsD3D11RegisterResource\0")
+                        .map_err(|e| e.to_string())?;
+                    std::mem::forget(library);
+                    Ok(function)
+                }
+            })
+            .clone()
+            .map_err(|error| anyhow!("cuGraphicsD3D11RegisterResource: {error}"))
     }
 
-    /// Copies `frame` into `image` (the same size); done when this returns.
-    fn copy(&mut self, frame: &Frame, stream: &CudaStream, image: &mut GpuImage) -> Result<()> {
-        // SAFETY: both textures belong to the frame's device, same size and format.
-        unsafe {
-            frame
-                .device_context()
-                .CopyResource(&self.texture, frame.as_raw_texture())
-        };
-        let pitch = self.width * 4;
-        let (target, guard) = image.buffer_mut().device_ptr_mut(stream);
-        let cu_stream = stream.cu_stream();
-        // SAFETY: the resource is registered and mapped only here; the copy
-        // stays within the mapped array and the image (width * 4 x height);
-        // the stream is synchronized before the image is used or unmapped
-        // memory is touched again.
-        unsafe {
-            check(
-                sys::cuGraphicsMapResources(1, &mut self.resource, cu_stream),
-                "mapping the capture texture",
-            )?;
-            let mut array = std::ptr::null_mut();
-            let copied = check(
-                sys::cuGraphicsSubResourceGetMappedArray(&mut array, self.resource, 0, 0),
-                "capture texture array",
-            )
-            .and_then(|()| {
-                // Every field spelled out: the memory types are enums without
-                // a zero value, so the struct cannot start zeroed.
-                let copy = sys::CUDA_MEMCPY2D {
-                    srcXInBytes: 0,
-                    srcY: 0,
-                    srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_ARRAY,
-                    srcHost: std::ptr::null(),
-                    srcDevice: 0,
-                    srcArray: array,
-                    srcPitch: 0,
-                    dstXInBytes: 0,
-                    dstY: 0,
-                    dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
-                    dstHost: std::ptr::null_mut(),
-                    dstDevice: target,
-                    dstArray: std::ptr::null_mut(),
-                    dstPitch: pitch,
-                    WidthInBytes: pitch,
-                    Height: self.height,
-                };
+    struct Interop {
+        texture: ID3D11Texture2D,
+        resource: sys::CUgraphicsResource,
+        width: usize,
+        height: usize,
+    }
+
+    // SAFETY: used only on the capture callback's thread after creation.
+    unsafe impl Send for Interop {}
+
+    impl Interop {
+        fn new(device: &ID3D11Device, frame: &ID3D11Texture2D, gpu: &Gpu) -> Result<Self> {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: plain D3D11 calls on live interfaces.
+            unsafe { frame.GetDesc(&mut desc) };
+            let ours = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture = None;
+            // SAFETY: as above.
+            unsafe { device.CreateTexture2D(&ours, None, Some(&mut texture)) }
+                .context("interop texture")?;
+            let texture = texture.context("interop texture")?;
+            gpu.context()
+                .bind_to_thread()
+                .map_err(|error| anyhow!("CUDA context: {error:?}"))?;
+            let mut resource = std::ptr::null_mut();
+            // SAFETY: registers a live texture of this device, read only from CUDA.
+            unsafe {
                 check(
-                    sys::cuMemcpy2DAsync_v2(&copy, cu_stream),
-                    "copying the capture",
-                )
-            });
-            check(
-                sys::cuGraphicsUnmapResources(1, &mut self.resource, cu_stream),
-                "unmapping the capture texture",
-            )?;
-            copied?;
-            check(sys::cuStreamSynchronize(cu_stream), "copying the capture")?;
+                    register_d3d11()?(&mut resource, texture.as_raw(), 0),
+                    "registering the capture texture with CUDA",
+                )?;
+                check(
+                    sys::cuGraphicsResourceSetMapFlags_v2(
+                        resource,
+                        sys::CUgraphicsMapResourceFlags::CU_GRAPHICS_MAP_RESOURCE_FLAGS_READ_ONLY
+                            as u32,
+                    ),
+                    "capture texture map flags",
+                )?;
+            }
+            Ok(Self {
+                texture,
+                resource,
+                width: desc.Width as usize,
+                height: desc.Height as usize,
+            })
         }
-        drop(guard);
-        Ok(())
+
+        fn copy(&mut self, frame: &Frame, stream: &CudaStream, image: &mut GpuImage) -> Result<()> {
+            // SAFETY: both textures belong to the frame's device, same size and format.
+            unsafe {
+                frame
+                    .device_context()
+                    .CopyResource(&self.texture, frame.as_raw_texture())
+            };
+            let pitch = self.width * 4;
+            let (target, guard) = image.buffer_mut().device_ptr_mut(stream);
+            let cu_stream = stream.cu_stream();
+            unsafe {
+                check(
+                    sys::cuGraphicsMapResources(1, &mut self.resource, cu_stream),
+                    "mapping the capture texture",
+                )?;
+                let mut array = std::ptr::null_mut();
+                let copied = check(
+                    sys::cuGraphicsSubResourceGetMappedArray(&mut array, self.resource, 0, 0),
+                    "capture texture array",
+                )
+                .and_then(|()| {
+                    let copy = sys::CUDA_MEMCPY2D {
+                        srcXInBytes: 0,
+                        srcY: 0,
+                        srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_ARRAY,
+                        srcHost: std::ptr::null(),
+                        srcDevice: 0,
+                        srcArray: array,
+                        srcPitch: 0,
+                        dstXInBytes: 0,
+                        dstY: 0,
+                        dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                        dstHost: std::ptr::null_mut(),
+                        dstDevice: target,
+                        dstArray: std::ptr::null_mut(),
+                        dstPitch: pitch,
+                        WidthInBytes: pitch,
+                        Height: self.height,
+                    };
+                    check(
+                        sys::cuMemcpy2DAsync_v2(&copy, cu_stream),
+                        "copying the capture",
+                    )
+                });
+                check(
+                    sys::cuGraphicsUnmapResources(1, &mut self.resource, cu_stream),
+                    "unmapping the capture texture",
+                )?;
+                copied?;
+                check(sys::cuStreamSynchronize(cu_stream), "copying the capture")?;
+            }
+            drop(guard);
+            Ok(())
+        }
     }
-}
 
-impl Drop for Interop {
-    fn drop(&mut self) {
-        // SAFETY: registered once in new, unregistered once here.
-        unsafe { sys::cuGraphicsUnregisterResource(self.resource) };
+    impl Drop for Interop {
+        fn drop(&mut self) {
+            unsafe { sys::cuGraphicsUnregisterResource(self.resource) };
+        }
     }
-}
 
-pub struct CaptureFlags {
-    pub latest: Arc<LatestFrame>,
-    pub gpu: Arc<Gpu>,
-}
+    pub struct CaptureFlags {
+        pub latest: Arc<LatestFrame>,
+        pub gpu: Arc<Gpu>,
+    }
 
-struct Handler {
-    latest: Arc<LatestFrame>,
-    gpu: Arc<Gpu>,
-    pool: ImagePool,
-    /// The GPU route, once set up; `Err` once it failed (frames are read back).
-    interop: Option<std::result::Result<Interop, ()>>,
-    scratch: Vec<u8>,
-    dropped: u64,
-}
+    pub(super) struct Handler {
+        latest: Arc<LatestFrame>,
+        gpu: Arc<Gpu>,
+        pool: ImagePool,
+        interop: Option<std::result::Result<Interop, ()>>,
+        scratch: Vec<u8>,
+        dropped: u64,
+    }
 
-impl GraphicsCaptureApiHandler for Handler {
-    type Flags = CaptureFlags;
-    type Error = anyhow::Error;
+    impl GraphicsCaptureApiHandler for Handler {
+        type Flags = CaptureFlags;
+        type Error = anyhow::Error;
 
-    fn new(context: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        let CaptureFlags { latest, gpu } = context.flags;
-        Ok(Self {
-            pool: ImagePool::new(&gpu)?,
-            latest,
-            gpu,
-            interop: None,
-            scratch: Vec::new(),
-            dropped: 0,
+        fn new(context: Context<Self::Flags>) -> Result<Self, Self::Error> {
+            let CaptureFlags { latest, gpu } = context.flags;
+            Ok(Self {
+                pool: ImagePool::new(&gpu)?,
+                latest,
+                gpu,
+                interop: None,
+                scratch: Vec::new(),
+                dropped: 0,
+            })
+        }
+
+        fn on_frame_arrived(
+            &mut self,
+            frame: &mut Frame,
+            _control: InternalCaptureControl,
+        ) -> Result<(), Self::Error> {
+            let at = Instant::now();
+            let (width, height) = (frame.width() as usize, frame.height() as usize);
+            let Some(slot) = self.pool.take(width, height)? else {
+                self.dropped += 1;
+                if self.dropped.is_power_of_two() {
+                    tracing::warn!(
+                        dropped = self.dropped,
+                        "no free capture buffer: frame dropped"
+                    );
+                }
+                return Ok(());
+            };
+            let image = Arc::get_mut(&mut self.pool.images[slot]).expect("free means unshared");
+            if self.interop.as_ref().is_some_and(|interop| {
+                interop
+                    .as_ref()
+                    .is_ok_and(|i| (i.width, i.height) != (width, height))
+            }) {
+                self.interop = None;
+            }
+            let interop = self.interop.get_or_insert_with(|| {
+                Interop::new(frame.device(), frame.as_raw_texture(), &self.gpu)
+                    .inspect(|_| tracing::info!("capture: D3D11 -> CUDA on the GPU"))
+                    .map_err(|error| {
+                        tracing::warn!(
+                            %error,
+                            "capture: no D3D11 / CUDA interop, reading frames back"
+                        )
+                    })
+            });
+            match interop {
+                Ok(interop) => interop.copy(frame, &self.pool.stream, image)?,
+                Err(()) => {
+                    let buffer = frame.buffer()?;
+                    let bgra = buffer.as_nopadding_buffer(&mut self.scratch);
+                    image.upload(&self.pool.stream, bgra)?;
+                }
+            }
+            self.latest.store(self.pool.images[slot].clone(), at);
+            Ok(())
+        }
+
+        fn on_closed(&mut self) -> Result<(), Self::Error> {
+            tracing::warn!("capture item closed");
+            Ok(())
+        }
+    }
+
+    pub(super) type WinControl = CaptureControl<Handler, anyhow::Error>;
+
+    pub(super) fn start(
+        index: usize,
+        fps: u32,
+        latest: Arc<LatestFrame>,
+        gpu: Arc<Gpu>,
+    ) -> Result<Capture> {
+        let monitor = if index == 0 {
+            Monitor::primary()
+        } else {
+            Monitor::from_index(index)
+        }
+        .map_err(|error| anyhow!("monitor {index}: {error}"))?;
+        let size = (
+            monitor.width().context("monitor width")? as usize,
+            monitor.height().context("monitor height")? as usize,
+        );
+        tracing::info!(
+            monitor = %monitor.name().unwrap_or_default(),
+            width = size.0,
+            height = size.1,
+            "capturing"
+        );
+        let settings = Settings::new(
+            monitor,
+            CursorCaptureSettings::WithCursor,
+            DrawBorderSettings::WithoutBorder,
+            SecondaryWindowSettings::Default,
+            MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(0.25 / fps as f64)),
+            DirtyRegionSettings::Default,
+            ColorFormat::Bgra8,
+            CaptureFlags { latest, gpu },
+        );
+        let control = Handler::start_free_threaded(settings)
+            .map_err(|error| anyhow!("starting capture: {error}"))?;
+        Ok(Capture {
+            size,
+            control: Some(control),
+            stop: Arc::new(AtomicBool::new(false)),
+            on_stop: None,
+            thread: None,
         })
     }
-
-    fn on_frame_arrived(
-        &mut self,
-        frame: &mut Frame,
-        _control: InternalCaptureControl,
-    ) -> Result<(), Self::Error> {
-        let at = Instant::now();
-        let (width, height) = (frame.width() as usize, frame.height() as usize);
-        let Some(slot) = self.pool.take(width, height)? else {
-            self.dropped += 1;
-            if self.dropped.is_power_of_two() {
-                tracing::warn!(
-                    dropped = self.dropped,
-                    "no free capture buffer: frame dropped"
-                );
-            }
-            return Ok(());
-        };
-        let image = Arc::get_mut(&mut self.pool.images[slot]).expect("free means unshared");
-        if self.interop.as_ref().is_some_and(|interop| {
-            interop
-                .as_ref()
-                .is_ok_and(|i| (i.width, i.height) != (width, height))
-        }) {
-            self.interop = None;
-        }
-        let interop = self.interop.get_or_insert_with(|| {
-            Interop::new(frame.device(), frame.as_raw_texture(), &self.gpu)
-                .inspect(|_| tracing::info!("capture: D3D11 -> CUDA on the GPU"))
-                .map_err(|error| tracing::warn!(%error, "capture: no D3D11 / CUDA interop, reading frames back"))
-        });
-        match interop {
-            Ok(interop) => interop.copy(frame, &self.pool.stream, image)?,
-            Err(()) => {
-                let buffer = frame.buffer()?;
-                let bgra = buffer.as_nopadding_buffer(&mut self.scratch);
-                image.upload(&self.pool.stream, bgra)?;
-            }
-        }
-        self.latest.store(self.pool.images[slot].clone(), at);
-        Ok(())
-    }
-
-    fn on_closed(&mut self) -> Result<(), Self::Error> {
-        tracing::warn!("capture item closed");
-        Ok(())
-    }
 }
 
-/// Starts capturing monitor `index` (1-based, as Windows numbers them; 0 is
-/// the primary) on its own thread, at up to 4x `fps` (a GPU copy each): the
-/// pipeline samples the newest on its own frame grid, so the capture should
-/// be fresh whenever it looks.
+#[cfg(windows)]
+pub use win::{register_d3d11, RegisterD3d11};
+
+/// Starts capturing monitor `index` (0 = primary, otherwise 1-based index).
 pub fn start(index: usize, fps: u32, latest: Arc<LatestFrame>, gpu: Arc<Gpu>) -> Result<Capture> {
-    let monitor = if index == 0 {
-        Monitor::primary()
-    } else {
-        Monitor::from_index(index)
+    #[cfg(windows)]
+    {
+        win::start(index, fps, latest, gpu)
     }
-    .map_err(|error| anyhow!("monitor {index}: {error}"))?;
-    let size = (
-        monitor.width().context("monitor width")? as usize,
-        monitor.height().context("monitor height")? as usize,
-    );
-    tracing::info!(
-        monitor = %monitor.name().unwrap_or_default(),
-        width = size.0,
-        height = size.1,
-        "capturing"
-    );
-    let settings = Settings::new(
-        monitor,
-        CursorCaptureSettings::WithCursor,
-        DrawBorderSettings::WithoutBorder,
-        SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(0.25 / fps as f64)),
-        DirtyRegionSettings::Default,
-        ColorFormat::Bgra8,
-        CaptureFlags { latest, gpu },
-    );
-    let control = Handler::start_free_threaded(settings)
-        .map_err(|error| anyhow!("starting capture: {error}"))?;
-    Ok(Capture {
-        size,
-        control: Some(control),
-        stop: Arc::new(AtomicBool::new(false)),
-        thread: None,
-    })
+    #[cfg(target_os = "linux")]
+    {
+        linux::start(index, fps, latest, gpu)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (index, fps, latest, gpu);
+        bail!("desktop capture is only supported on Windows and Linux; use --synthetic")
+    }
 }
 
 /// A moving test pattern of `size` at `fps` instead of the screen: every
@@ -506,8 +532,10 @@ pub fn start_synthetic(
     tracing::info!(width, height, fps, "synthetic capture (test pattern)");
     Ok(Capture {
         size,
+        #[cfg(windows)]
         control: None,
         stop,
+        on_stop: None,
         thread: Some(thread),
     })
 }
@@ -515,20 +543,26 @@ pub fn start_synthetic(
 /// A running capture; it stops when this is dropped.
 pub struct Capture {
     pub size: (usize, usize),
-    control: Option<CaptureControl<Handler, anyhow::Error>>,
-    /// Stops the synthetic source, and its thread (joined on drop: a host
-    /// may unload the code right after).
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<Result<()>>>,
+    #[cfg(windows)]
+    control: Option<win::WinControl>,
+    /// Stops the capture loop, and its thread (joined on drop).
+    pub(crate) stop: Arc<AtomicBool>,
+    /// Optional platform cleanup invoked before joining `thread` (e.g. kill child process).
+    pub(crate) on_stop: Option<Box<dyn FnOnce() + Send>>,
+    pub(crate) thread: Option<std::thread::JoinHandle<Result<()>>>,
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(windows)]
         if let Some(control) = self.control.take() {
             if let Err(error) = control.stop() {
                 tracing::warn!(%error, "stopping the capture");
             }
+        }
+        if let Some(on_stop) = self.on_stop.take() {
+            on_stop();
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

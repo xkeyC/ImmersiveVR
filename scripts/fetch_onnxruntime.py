@@ -64,8 +64,8 @@ PACKAGES = {
         ("/lib/onnxruntime.dll", "/lib/onnxruntime_providers_shared.dll"),
     ),
     ("Linux", "gpu"): Package(
-        f"{GITHUB}/onnxruntime-linux-x64-gpu_cuda12-{ORT_VERSION}.tgz",
-        "f9886932ee7bb0b4d3fcab736a392d4ff5efaa0672b47f19f0cec03437cf64f1",
+        f"{GITHUB}/onnxruntime-linux-x64-gpu_cuda13-{ORT_VERSION}.tgz",
+        "382d79133112388cf94ce5855789b7c9bef12bef76a08b6b277e5a317213adcd",
         (
             f"/lib/libonnxruntime.so.{ORT_VERSION}",
             "/lib/libonnxruntime_providers_shared.so",

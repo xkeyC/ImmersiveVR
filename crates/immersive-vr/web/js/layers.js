@@ -49,6 +49,14 @@ function describe(textureType, subs) {
 
 /** Whether this browser can make the layers this module needs. */
 export function layersAvailable() {
+  const params = new URLSearchParams(location.search);
+  if (params.get("layers") === "0") return false;
+  // PICO Browser's custom WebXR Layers runtime (PicoXRLayersManager) ignores
+  // cylinder viewPixelWidth/texture-array and maps stereo eye viewports wrong,
+  // whereas standard XRWebGLLayer renders both eyes cleanly at native 2592×2400.
+  if (/\bPicoBrowser\b/i.test(navigator.userAgent) && params.get("layers") !== "1") {
+    return false;
+  }
   return typeof XRWebGLBinding !== "undefined" &&
     typeof XRWebGLBinding.prototype.createCylinderLayer === "function" &&
     typeof XRWebGLBinding.prototype.createProjectionLayer === "function";
@@ -60,12 +68,26 @@ export class ScreenLayers {
     this.session = session;
     this.space = space;
     this.binding = new XRWebGLBinding(session, gl);
-    this.projection = this.binding.createProjectionLayer({
-      textureType: "texture",
-      colorFormat: gl.RGBA8,
-      depthFormat: 0,
-      scaleFactor: 1.0,
-    });
+    // Prefer no depth buffer (saves memory on Quest); some browsers (e.g. PICO
+    // Browser) reject depthFormat: 0, so fall back to browser default / standard formats.
+    const projectionOpts = [
+      { textureType: "texture", colorFormat: gl.RGBA8, depthFormat: 0, scaleFactor: 1.0 },
+      { textureType: "texture", colorFormat: gl.RGBA8, scaleFactor: 1.0 },
+      { textureType: "texture", colorFormat: gl.RGBA8, depthFormat: gl.DEPTH_COMPONENT16, scaleFactor: 1.0 },
+      { textureType: "texture", colorFormat: gl.RGBA8, depthFormat: gl.DEPTH_COMPONENT24, scaleFactor: 1.0 },
+      { scaleFactor: 1.0 },
+    ];
+    let lastError = null;
+    this.projection = null;
+    for (const opts of projectionOpts) {
+      try {
+        this.projection = this.binding.createProjectionLayer(opts);
+        break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!this.projection) throw lastError;
     // Composite with alpha: transparent wherever no panel or ray is drawn.
     if ("blendTextureSourceAlpha" in this.projection) this.projection.blendTextureSourceAlpha = true;
     this.framebuffer = gl.createFramebuffer();
@@ -88,12 +110,14 @@ export class ScreenLayers {
       }
     }
     this.cylinder = null;
+    this.cylinderFailed = false;
+    this.cylinderIncompleteCount = 0;
     this.size = "";
     this.placement = "";
     this.drawnUploads = -1;
     /** How the compositor stores the eye images (diagnostics). */
     this.info = "";
-    session.updateRenderState({ layers: this.stack() });
+    session.updateRenderState({ layers: this.stack(), depthNear: 0.05, depthFar: 100 });
   }
 
   /** The layers bottom to top: the dimming, the screen, the panel. */
@@ -107,7 +131,7 @@ export class ScreenLayers {
     if (settings.background === this.drawnBackground && !this.dim.needsRedraw) return;
     const sub = this.binding.getSubImage(this.dim, xrFrame);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sub.colorTexture, 0);
+    attach(sub, false);
     const v = sub.viewport;
     gl.viewport(v.x, v.y, v.width, v.height);
     gl.clearColor(0, 0, 0, 1 - settings.background);
@@ -125,14 +149,21 @@ export class ScreenLayers {
     // One image per eye. (Quest's browser showed a packed stereo-top-bottom
     // layer's whole texture to the right eye only, and a stereo layer of
     // plain textures only to the left eye: its eye images are the slices of
-    // a texture array.) Plain textures where arrays are not offered.
-    for (const textureType of ["texture-array", "texture"]) {
+    // a texture array.) Plain textures or stereo-top-bottom where arrays are not offered.
+    const candidates = [
+      { layout: "stereo", textureType: "texture-array" },
+      { layout: "stereo", textureType: "texture" },
+      { layout: "stereo-top-bottom", textureType: "texture" },
+    ];
+    let lastError = null;
+    this.cylinder = null;
+    for (const { layout, textureType } of candidates) {
       try {
         this.cylinder = this.binding.createCylinderLayer({
           space: this.space,
           viewPixelWidth: eye.width,
           viewPixelHeight: eye.height,
-          layout: "stereo",
+          layout,
           textureType,
           colorFormat: gl.RGBA8,
           isStatic: false,
@@ -140,10 +171,11 @@ export class ScreenLayers {
         this.textureType = textureType;
         break;
       } catch (error) {
-        if (textureType === "texture") throw error;
-        console.warn("[ivr] no texture-array cylinder layer", error);
+        lastError = error;
+        console.warn(`[ivr] no ${layout}/${textureType} cylinder layer`, error);
       }
     }
+    if (!this.cylinder) throw lastError;
     // Supersampling and sharpening for text where the compositor offers it.
     try { if ("quality" in this.cylinder) this.cylinder.quality = "text-optimized"; } catch { /* not offered */ }
     this.size = size;
@@ -173,24 +205,49 @@ export class ScreenLayers {
 
   /** Copies the newest frame into the layer if there is something new to show. */
   drawScreen(xrFrame, uploads) {
-    this.drawDim(xrFrame);
-    if (!this.ensureCylinder()) return;
-    this.place();
-    if (uploads === this.drawnUploads && !this.cylinder.needsRedraw) return;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
-    const subs = [];
-    for (const eye of ["left", "right"]) {
-      // The eye images may be slices of one texture array, separate
-      // textures, or parts of one texture (the viewport says which part).
-      const sub = this.binding.getSubImage(this.cylinder, xrFrame, eye);
-      const status = attach(sub, this.textureType === "texture-array");
-      const v = sub.viewport;
-      gl.viewport(v.x, v.y, v.width, v.height);
-      if (!drawEyePicture(eye)) return;
-      subs.push({ eye, sub, status });
+    try { this.drawDim(xrFrame); } catch (error) {
+      console.warn("[ivr] equirect dim layer failed, disabling", error);
+      this.dim?.destroy?.();
+      this.dim = null;
+      this.session.updateRenderState({ layers: this.stack() });
     }
-    if (!this.info) this.info = describe(this.textureType, subs);
-    this.drawnUploads = uploads;
+    if (this.cylinderFailed) return false;
+    try {
+      if (!this.ensureCylinder()) return true;
+      this.place();
+      if (uploads === this.drawnUploads && !this.cylinder.needsRedraw) return true;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
+      const subs = [];
+      for (const eye of ["left", "right"]) {
+        // The eye images may be slices of one texture array, separate
+        // textures, or parts of one texture (the viewport says which part).
+        const sub = this.binding.getSubImage(this.cylinder, xrFrame, eye);
+        const status = attach(sub, this.textureType === "texture-array");
+        if (status !== gl.FRAMEBUFFER_COMPLETE) {
+          this.cylinderIncompleteCount++;
+          if (this.cylinderIncompleteCount >= 3) {
+            throw new Error(`cylinder framebuffer incomplete (0x${status.toString(16)})`);
+          }
+          return true;
+        }
+        this.cylinderIncompleteCount = 0;
+        const v = sub.viewport;
+        gl.viewport(v.x, v.y, v.width, v.height);
+        if (!drawEyePicture(eye)) return true;
+        subs.push({ eye, sub, status });
+      }
+      if (!this.info) this.info = describe(this.textureType, subs);
+      this.drawnUploads = uploads;
+      return true;
+    } catch (error) {
+      console.warn("[ivr] cylinder layer failed, falling back to projection layer", error);
+      this.cylinder?.destroy?.();
+      this.cylinder = null;
+      this.cylinderFailed = true;
+      this.info = "projection-only";
+      this.session.updateRenderState({ layers: this.stack() });
+      return false;
+    }
   }
 
   /** Clears each view of the overlay and lets `draw(view)` paint into it. */
@@ -200,7 +257,7 @@ export class ScreenLayers {
     gl.clearColor(0, 0, 0, 0);
     for (const view of viewerPose.views) {
       const sub = this.binding.getViewSubImage(this.projection, view);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sub.colorTexture, 0);
+      attach(sub, false);
       const v = sub.viewport;
       gl.viewport(v.x, v.y, v.width, v.height);
       // Views may share one texture: clear only this view's part.

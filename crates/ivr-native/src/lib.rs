@@ -25,6 +25,8 @@
 //! Functions return 0 on success; `ivr_last_error` gives the reason
 //! otherwise. Panics never cross the boundary.
 
+#![cfg(windows)]
+
 use anyhow::{anyhow, bail, Context as _, Result};
 use cudarc::driver::{sys, CudaStream, DevicePtr};
 use depth_infer::{init_runtime, Provider, RuntimeOptions};
@@ -66,6 +68,8 @@ pub struct Config {
     /// Directories with CUDA / cuDNN / TensorRT libraries.
     pub lib_dirs: Vec<PathBuf>,
     pub models: PathBuf,
+    pub depth_model: String,
+    pub stereo_mode: String,
     pub stereo_models: PathBuf,
     pub depth_size: String,
     pub providers: String,
@@ -90,6 +94,8 @@ impl Default for Config {
             ort: None,
             lib_dirs: Vec::new(),
             models: "models/depth".into(),
+            depth_model: "pico".into(),
+            stereo_mode: "pico".into(),
             stereo_models: "models/stereo".into(),
             depth_size: "770x434".into(),
             providers: "trt,cuda,dml,cpu".into(),
@@ -247,8 +253,14 @@ fn init(config: &Config) -> Result<()> {
         })
         .clone()
         .map_err(|e| anyhow!("ONNX Runtime: {e}"))?;
+    let stereo_mode = match config.stereo_mode.to_ascii_lowercase().as_str() {
+        "iw3" => engines::StereoMode::Iw3,
+        _ => engines::StereoMode::Pico,
+    };
     let engines = engines::load(&engines::EngineOptions {
         models: config.models.clone(),
+        depth_model: config.depth_model.clone(),
+        stereo_mode,
         stereo_models: config.stereo_models.clone(),
         depth_size: engines::parse_size(&config.depth_size)?,
         providers: Provider::parse_list(&config.providers)?,
