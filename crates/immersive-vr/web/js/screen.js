@@ -14,10 +14,33 @@ precision highp float;
 in vec2 uv;
 uniform sampler2D frame;
 uniform vec4 region;            // xy offset, zw size, in texture uv
+uniform float sharpen;          // > 0: LOD bias + Contrast-Adaptive Sharpening
 out vec4 color;
 void main() {
-  color = vec4(texture(frame, region.xy + uv * region.zw).rgb, 1.0);
-}`, ["position", "texcoord"], ["mvp", "frame", "region"]);
+  vec2 lo = region.xy + vec2(0.0, 0.0005);
+  vec2 hi = region.xy + region.zw - vec2(0.0, 0.0005);
+  vec2 p = clamp(region.xy + uv * region.zw, lo, hi);
+  if (sharpen <= 0.0) {
+    color = vec4(texture(frame, p).rgb, 1.0);
+    return;
+  }
+  // Mild negative LOD bias avoids blurry box-filtered mip 1/2 without Moire aliasing,
+  // and subtle CAS restores crisp fine detail.
+  float bias = -0.35;
+  vec3 c = texture(frame, p, bias).rgb;
+  vec2 dx = dFdx(p);
+  vec2 dy = dFdy(p);
+  vec3 n = texture(frame, clamp(p - dy, lo, hi), bias).rgb;
+  vec3 s = texture(frame, clamp(p + dy, lo, hi), bias).rgb;
+  vec3 w = texture(frame, clamp(p - dx, lo, hi), bias).rgb;
+  vec3 e = texture(frame, clamp(p + dx, lo, hi), bias).rgb;
+  vec3 mn = min(c, min(min(n, s), min(w, e)));
+  vec3 mx = max(c, max(max(n, s), max(w, e)));
+  vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+  vec3 weight = -amp * sharpen;
+  vec3 outColor = (c + (n + s + w + e) * weight) / (1.0 + 4.0 * weight);
+  color = vec4(clamp(outColor, 0.0, 1.0), 1.0);
+}`, ["position", "texcoord"], ["mvp", "frame", "region", "sharpen"]);
 
 const COLUMNS = 96;
 const strip = mesh(new Float32Array((COLUMNS + 1) * 2 * 5), 5);
@@ -90,7 +113,7 @@ function eyeRect(eye) {
   return stream.info.layout[eye === "right" ? "right" : "left"];
 }
 
-function bind(eye, mvp) {
+function bind(eye, mvp, sharpen = 0.0) {
   const { p, u } = shader;
   gl.useProgram(p);
   gl.activeTexture(gl.TEXTURE0);
@@ -98,6 +121,7 @@ function bind(eye, mvp) {
   gl.uniform1i(u.frame, 0);
   gl.uniformMatrix4fv(u.mvp, false, mvp);
   gl.uniform4fv(u.region, region(eyeRect(eye)));
+  gl.uniform1f(u.sharpen, sharpen);
 }
 
 /** Draws the screen as `eye` ("left" or "right") sees it, in 3D. */
@@ -105,7 +129,7 @@ export function drawScreen(viewProjection, eye) {
   if (!stream.info || !video.ready) return;
   if (dirty) rebuild();
   const model = multiply(translation(...anchor.position), rotationY(anchor.yaw));
-  bind(eye, multiply(viewProjection, model));
+  bind(eye, multiply(viewProjection, model), 0.10);
   gl.bindVertexArray(strip.vao);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, strip.count);
 }
@@ -114,7 +138,7 @@ export function drawScreen(viewProjection, eye) {
 export function drawEyePicture(eye) {
   if (!stream.info || !video.ready) return false;
   gl.bindVertexArray(fullscreen.vao);
-  bind(eye, IDENTITY);
+  bind(eye, IDENTITY, 0.0);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   return true;
 }

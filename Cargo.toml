@@ -18,7 +18,7 @@ publish = false
 # a raw CUDA pointer (capture interop) must go through the C API with the real
 # MemoryInfo, as local-multimodal-infra `wrap_memory` (a183eb4) does. The
 # `cuda_graph_tracks_new_frames` real-model test covers the CUDA graph path.
-ort = { version = "=2.0.0-rc.13", default-features = false }
+ort = { version = "=2.0.0-rc.15", default-features = false }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

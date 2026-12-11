@@ -15,7 +15,10 @@ import { $, app, showStart, t } from "./ui.js";
 
 let session = null;
 let space = null;
+let viewerSpace = null;
+let lastViewer = null;
 let layers = null;
+let layersDisabled = false;
 let frames = 0;
 let framesSince = performance.now();
 let recenterRequested = false;
@@ -60,17 +63,33 @@ export function updateEnterLabel() {
 
 async function startXR(mode) {
   try {
-    const next = await navigator.xr.requestSession(mode, { optionalFeatures: ["local-floor", "layers"] });
+    if (gl.makeXRCompatible) await gl.makeXRCompatible();
+    const wantLayers = !layersDisabled && layersAvailable();
+    const optionalFeatures = wantLayers ? ["local-floor", "layers"] : ["local-floor"];
+    let next = await navigator.xr.requestSession(mode, { optionalFeatures });
+    space = await next.requestReferenceSpace("local");
+    layers = null;
+    if (wantLayers) {
+      try {
+        layers = new ScreenLayers(next, space);
+      } catch (error) {
+        console.warn("[ivr] WebXR layers unavailable, falling back to XRWebGLLayer", error);
+        layersDisabled = true;
+        // Some runtimes (e.g. PICO Browser) break XRWebGLLayer on a session
+        // that already enabled the "layers" feature; re-open without "layers".
+        if (next.enabledFeatures?.includes("layers")) {
+          await next.end().catch(() => {});
+          next = await navigator.xr.requestSession(mode, { optionalFeatures: ["local-floor"] });
+          space = await next.requestReferenceSpace("local");
+        }
+      }
+    }
     session = next;
+    viewerSpace = await next.requestReferenceSpace("viewer").catch(() => null);
+    lastViewer = null;
     app.inXR = true;
     app.xrMode = mode;
     app.blendMode = next.environmentBlendMode ?? "?";
-    space = await next.requestReferenceSpace("local");
-    layers = null;
-    if (layersAvailable()) {
-      try { layers = new ScreenLayers(next, space); }
-      catch (error) { console.warn("[ivr] WebXR layers unavailable, drawing into the eye buffers", error); }
-    }
     app.layers = layers !== null;
     // A refresh rate that is a multiple of the stream's (60 fps: 120 Hz)
     // shows every frame for the same number of refreshes; 72 or 90 Hz cannot.
@@ -82,31 +101,40 @@ async function startXR(mode) {
     }
     app.frameRates = rates.join("/");
     if (layers) {
-      next.updateRenderState({ depthNear: 0.05, depthFar: 100 });
       // The eye pictures are drawn at the picture's own size: no minification.
       setVideoMipmaps(false);
     } else {
       // Same layer for both modes (alpha kept: passthrough needs it, VR ignores it).
-      const layer = new XRWebGLLayer(next, gl, { framebufferScaleFactor: 1.2, alpha: true, antialias: false });
+      // Supersample the eye buffer (~1.25x, well inside PICO's 4160x3552 runtime max)
+      // so the virtual screen keeps crisp text and detail after lens distortion.
+      const nativeScale = XRWebGLLayer.getNativeFramebufferScaleFactor?.(next) || 1.0;
+      const framebufferScaleFactor = Math.min(1.25, Math.max(1.2, nativeScale));
+      const layer = new XRWebGLLayer(next, gl, { framebufferScaleFactor, alpha: true, antialias: false });
       next.updateRenderState({ baseLayer: layer, depthNear: 0.05, depthFar: 100 });
     }
     anchor.set = false;
     panel.visible = true;
     panel.placed = false;
     markPanelDirty();
+    const eventViewer = (xrFrame) => {
+      const pose = viewerSpace ? xrFrame.getPose(viewerSpace, space) : null;
+      return pose ? poseInfo(pose.transform) : lastViewer;
+    };
     next.addEventListener("select", (event) => {
       const pose = event.frame.getPose(event.inputSource.targetRaySpace, space);
-      const viewer = event.frame.getViewerPose(space);
-      if (pose && viewer) select(...rayFromPose(pose.transform), poseInfo(viewer.transform));
+      const viewer = eventViewer(event.frame);
+      if (pose && viewer) select(...rayFromPose(pose.transform), viewer);
     });
     next.addEventListener("squeeze", (event) => {
-      const viewer = event.frame.getViewerPose(space);
+      const viewer = eventViewer(event.frame);
       panel.visible = !panel.visible;
-      if (panel.visible && viewer) { const v = poseInfo(viewer.transform); placePanel(v.position, v.yaw); }
+      if (panel.visible && viewer) placePanel(viewer.position, viewer.yaw);
       markPanelDirty();
     });
     next.addEventListener("end", () => {
       session = null;
+      viewerSpace = null;
+      lastViewer = null;
       layers = null;
       app.inXR = false;
       app.xrMode = "";
@@ -152,6 +180,7 @@ function frame(time, xrFrame) {
   const viewerPose = xrFrame.getViewerPose(space);
   if (!viewerPose) return;
   const viewer = poseInfo(viewerPose.transform);
+  lastViewer = viewer;
   if (!anchor.set || recenterRequested) {
     Object.assign(anchor, viewer, { set: true });
     if (recenterRequested || !panel.placed) placePanel(viewer.position, viewer.yaw);
@@ -169,9 +198,14 @@ function frame(time, xrFrame) {
   updateHover(pointers);
   const viewProjection = (view) => multiply(view.projectionMatrix, view.transform.inverse.matrix);
   if (layers) {
-    layers.drawScreen(xrFrame, video.uploads);
+    const drewCylinder = layers.drawScreen(xrFrame, video.uploads);
+    if (!drewCylinder && !video.mipmaps) setVideoMipmaps(true);
     app.layerInfo = layers.info;
-    layers.drawOverlay(viewerPose, (view) => drawPanel(viewProjection(view), pointers));
+    layers.drawOverlay(viewerPose, (view) => {
+      const vp = viewProjection(view);
+      if (!drewCylinder) drawScreen(vp, view.eye);
+      drawPanel(vp, pointers);
+    });
     return;
   }
   const layer = current.renderState.baseLayer;

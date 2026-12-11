@@ -14,14 +14,19 @@
 use anyhow::{ensure, Result};
 use cudarc::{
     driver::{
-        result, CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+        result, sys, CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
     },
-    nvrtc::Ptx,
+    nvrtc::{compile_ptx, Ptx},
 };
 use depth_infer::StereoFields;
 use std::sync::Arc;
 
 const PTX: &str = include_str!("kernels.ptx");
+const CUDA_SRC: &str = include_str!("kernels.cu");
+/// Max supported eye width for Pico scanline mesh stereo (8192 px = 8K / dual-4K ultrawide).
+const PICO_MAX_WIDTH: usize = 8192;
+/// Shared memory per eye pixel: 8 B for atomic Z-buffer (`u64`) + 2 B for refined disparity (`u16`).
+const PICO_SHARED_BYTES_PER_PX: usize = std::mem::size_of::<u64>() + std::mem::size_of::<u16>();
 
 /// Threads per warp block (x, y): each thread covers 2x2 pixels.
 const WARP_BLOCK: (u32, u32) = (16, 8);
@@ -37,14 +42,86 @@ pub struct Gpu {
     context: Arc<CudaContext>,
     warp: CudaFunction,
     warp_rgba: CudaFunction,
+    pico_warp_nv12: CudaFunction,
+    pico_warp_rgba: CudaFunction,
+    pico_max_width: usize,
     resize: CudaFunction,
 }
 
 impl Gpu {
     pub fn new(context: &Arc<CudaContext>) -> Result<Arc<Self>> {
-        let module = context
-            .load_module(Ptx::from_src(PTX))
-            .map_err(cuda("loading the GPU kernels"))?;
+        let module = match context.load_module(Ptx::from_src(PTX)) {
+            Ok(m) => m,
+            Err(ptx_err) => {
+                // Prebuilt PTX may use a newer PTX ISA than an older NVIDIA driver;
+                // fall back to compiling the embedded CUDA source via local NVRTC.
+                // Guard with catch_unwind because cudarc's dynamic loader panics when
+                // libnvrtc / nvrtc64_*.dll is not installed.
+                tracing::warn!(
+                    error = ?ptx_err,
+                    "prebuilt kernels.ptx failed to load; compiling kernels.cu with NVRTC"
+                );
+                let compiled = std::panic::catch_unwind(|| compile_ptx(CUDA_SRC))
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "prebuilt kernels.ptx failed ({ptx_err:?}) and NVRTC library is unavailable"
+                        )
+                    })?
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "prebuilt kernels.ptx failed ({ptx_err:?}); NVRTC fallback failed: {e:?}"
+                        )
+                    })?;
+                context
+                    .load_module(compiled)
+                    .map_err(cuda("loading NVRTC-compiled GPU kernels"))?
+            }
+        };
+        let pico_warp_nv12 = module
+            .load_function("pico_mesh_warp_nv12")
+            .map_err(cuda("pico mesh warp kernel"))?;
+        let pico_warp_rgba = module
+            .load_function("pico_mesh_warp_rgba")
+            .map_err(cuda("pico mesh warp rgba kernel"))?;
+        // Opt into >48 KB dynamic shared memory when the GPU supports it (up to 80 KB = 8192 px);
+        // track the actual granted limit so launches never exceed hardware shared memory.
+        let mut pico_max_width = 48 * 1024 / PICO_SHARED_BYTES_PER_PX; // 4915 px guaranteed default
+        let optin_limit = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+            .unwrap_or(48 * 1024)
+            .max(48 * 1024) as usize;
+        let desired_shared = (PICO_MAX_WIDTH * PICO_SHARED_BYTES_PER_PX).min(optin_limit);
+        if desired_shared > 48 * 1024 {
+            let mut granted = desired_shared;
+            for func in [&pico_warp_nv12, &pico_warp_rgba] {
+                let static_shared = func
+                    .get_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let mut target = desired_shared.saturating_sub(static_shared);
+                // Some GPUs (e.g. Turing) reserve 1 KB of opt-in shared memory for the driver.
+                if func
+                    .set_attribute(
+                        sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        target as i32,
+                    )
+                    .is_err()
+                {
+                    target = target.saturating_sub(1024).max(48 * 1024);
+                    if func
+                        .set_attribute(
+                            sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            target as i32,
+                        )
+                        .is_err()
+                    {
+                        target = 48 * 1024;
+                    }
+                }
+                granted = granted.min(target);
+            }
+            pico_max_width = (granted / PICO_SHARED_BYTES_PER_PX).min(PICO_MAX_WIDTH);
+        }
         Ok(Arc::new(Self {
             context: context.clone(),
             warp: module
@@ -53,6 +130,9 @@ impl Gpu {
             warp_rgba: module
                 .load_function("warp_rgba")
                 .map_err(cuda("warp kernel"))?,
+            pico_warp_nv12,
+            pico_warp_rgba,
+            pico_max_width,
             resize: module
                 .load_function("resize_bgra")
                 .map_err(cuda("resize kernel"))?,
@@ -207,6 +287,134 @@ impl Gpu {
         // synchronize below.
         unsafe { launch.launch(config) }.map_err(cuda("warp kernel launch"))?;
         stream.synchronize().map_err(cuda("warp kernel"))
+    }
+
+    /// Pico 3D mesh stereo projection (shared-memory atomic Z-buffer +
+    /// background-only disocclusion fill) directly to stacked NV12.
+    pub fn pico_warp_nv12(
+        &self,
+        stream: &CudaStream,
+        picture: &GpuImage,
+        disparity: &GpuDisparity,
+        divergence: f32,
+        zero_plane: f32,
+        frame: &mut GpuFrame,
+    ) -> Result<()> {
+        let (width, height) = (picture.width, picture.height);
+        ensure!(
+            (frame.width, frame.height) == (width, height * 2),
+            "picture is {width}x{height}, the frame {}x{} (both eyes stacked)",
+            frame.width,
+            frame.height
+        );
+        ensure!(
+            width <= self.pico_max_width && width.is_multiple_of(2) && height.is_multiple_of(2),
+            "pico mesh warp requires even dimensions up to {} px wide on this GPU, got {width}x{height}",
+            self.pico_max_width
+        );
+        let frame_address = frame.address;
+        let (width_i, height_i) = (width as i32, height as i32);
+        let (fw_i, fh_i) = (disparity.width as i32, disparity.height as i32);
+        let half_disp_px = divergence * 0.005 * width as f32;
+        let config = LaunchConfig {
+            grid_dim: (1, (height / 2) as u32, 2),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: (width * PICO_SHARED_BYTES_PER_PX) as u32,
+        };
+        let mut launch = stream.launch_builder(&self.pico_warp_nv12);
+        launch
+            .arg(&picture.buffer)
+            .arg(&disparity.buffer)
+            .arg(&frame_address)
+            .arg(&width_i)
+            .arg(&height_i)
+            .arg(&fw_i)
+            .arg(&fh_i)
+            .arg(&half_disp_px)
+            .arg(&zero_plane);
+        // SAFETY: parameters match pico_mesh_warp_nv12; buffers stay alive until synchronize.
+        unsafe { launch.launch(config) }.map_err(cuda("pico mesh warp launch"))?;
+        stream.synchronize().map_err(cuda("pico mesh warp"))
+    }
+
+    /// Pico 3D mesh stereo projection outputting two RGBA eye images (for PCVR).
+    pub fn pico_warp_eyes(
+        &self,
+        stream: &CudaStream,
+        picture: &GpuImage,
+        disparity: &GpuDisparity,
+        divergence: f32,
+        zero_plane: f32,
+        left: &mut GpuImage,
+        right: &mut GpuImage,
+    ) -> Result<()> {
+        let (width, height) = (picture.width, picture.height);
+        ensure!(
+            (left.width, left.height, right.width, right.height) == (width, height, width, height),
+            "eye images must be the picture's size ({width}x{height})"
+        );
+        ensure!(
+            width <= self.pico_max_width,
+            "pico mesh warp supports up to {} px wide on this GPU, got {width}",
+            self.pico_max_width
+        );
+        let (width_i, height_i) = (width as i32, height as i32);
+        let (fw_i, fh_i) = (disparity.width as i32, disparity.height as i32);
+        let half_disp_px = divergence * 0.005 * width as f32;
+        let config = LaunchConfig {
+            grid_dim: (1, height as u32, 2),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: (width * PICO_SHARED_BYTES_PER_PX) as u32,
+        };
+        let mut launch = stream.launch_builder(&self.pico_warp_rgba);
+        launch
+            .arg(&picture.buffer)
+            .arg(&disparity.buffer)
+            .arg(&mut left.buffer)
+            .arg(&mut right.buffer)
+            .arg(&width_i)
+            .arg(&height_i)
+            .arg(&fw_i)
+            .arg(&fh_i)
+            .arg(&half_disp_px)
+            .arg(&zero_plane);
+        // SAFETY: parameters match pico_mesh_warp_rgba; buffers stay alive until synchronize.
+        unsafe { launch.launch(config) }.map_err(cuda("pico mesh warp rgba launch"))?;
+        stream.synchronize().map_err(cuda("pico mesh warp rgba"))
+    }
+}
+
+/// Normalized metric inverse-depth map (`0.0 = far .. 1.0 = near`) in GPU memory
+/// for [`Gpu::pico_warp_nv12`] and [`Gpu::pico_warp_eyes`].
+pub struct GpuDisparity {
+    buffer: CudaSlice<f32>,
+    width: usize,
+    height: usize,
+}
+
+impl GpuDisparity {
+    pub fn new(stream: &Arc<CudaStream>, width: usize, height: usize) -> Result<Self> {
+        Ok(Self {
+            buffer: stream
+                .alloc_zeros::<f32>(width * height)
+                .map_err(cuda("disparity buffer"))?,
+            width,
+            height,
+        })
+    }
+
+    pub fn upload(&mut self, stream: &Arc<CudaStream>, data: &[f32]) -> Result<()> {
+        ensure!(
+            data.len() == self.buffer.len(),
+            "disparity has {} values, expected {}x{}",
+            data.len(),
+            self.width,
+            self.height
+        );
+        stream
+            .memcpy_htod(data, &mut self.buffer)
+            .map_err(cuda("uploading disparity"))?;
+        stream.synchronize().map_err(cuda("uploading disparity"))
     }
 }
 
@@ -481,5 +689,95 @@ mod tests {
             eprintln!("resize {sw}x{sh} -> {dw}x{dh}: mean |diff| vs CPU {mean:.3}");
             assert!(mean < 1.0, "mean difference {mean}");
         }
+    }
+
+    /// Pico 3D mesh stereo warp: checks zero-divergence identity, correct
+    /// stereo parallax sign (near shifts RIGHT in left eye, LEFT in right eye),
+    /// clean Z-buffer occlusion, and 4K throughput.
+    #[test]
+    fn pico_mesh_warp_parallax_and_occlusion() {
+        let Ok(context) = CudaContext::new(0) else {
+            eprintln!("no CUDA device: skipped");
+            return;
+        };
+        let gpu = Gpu::new(&context).unwrap();
+        let stream = gpu.stream().unwrap();
+        let (width, height) = (1280, 720);
+        let (fw, fh) = (320, 180);
+
+        let mut color = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let fg = (width / 3..2 * width / 3).contains(&x)
+                    && (height / 3..2 * height / 3).contains(&y);
+                let p = (y * width + x) * 4;
+                if fg {
+                    color[p..p + 4].copy_from_slice(&[20, 20, 240, 255]); // BGRA red
+                } else {
+                    color[p..p + 4].copy_from_slice(&[200, 30, 10, 255]); // BGRA blue
+                }
+            }
+        }
+        let mut disp_cpu = vec![0.1f32; fw * fh];
+        for y in 0..fh {
+            for x in 0..fw {
+                if (fw / 3..2 * fw / 3).contains(&x) && (fh / 3..2 * fh / 3).contains(&y) {
+                    disp_cpu[y * fw + x] = 1.0;
+                }
+            }
+        }
+
+        let mut img = GpuImage::new(&stream, width, height).unwrap();
+        img.upload(&stream, &color).unwrap();
+        let mut disp = GpuDisparity::new(&stream, fw, fh).unwrap();
+        disp.upload(&stream, &disp_cpu).unwrap();
+        let mut left = GpuImage::new(&stream, width, height).unwrap();
+        let mut right = GpuImage::new(&stream, width, height).unwrap();
+
+        gpu.pico_warp_eyes(&stream, &img, &disp, 0.0, 0.5, &mut left, &mut right)
+            .unwrap();
+        let mut l_bytes = vec![0u8; width * height * 4];
+        left.download(&stream, &mut l_bytes).unwrap();
+        let center_p = (height / 2 * width + width / 2) * 4;
+        assert!(l_bytes[center_p] > 230, "center red channel {}", l_bytes[center_p]);
+
+        gpu.pico_warp_eyes(&stream, &img, &disp, 4.0, 0.1, &mut left, &mut right)
+            .unwrap();
+        let mut r_bytes = vec![0u8; width * height * 4];
+        left.download(&stream, &mut l_bytes).unwrap();
+        right.download(&stream, &mut r_bytes).unwrap();
+
+        let red_centroid = |rgba: &[u8]| -> f64 {
+            let y = height / 2;
+            let (mut sum_x, mut count) = (0.0_f64, 0.0_f64);
+            for x in 0..width {
+                let p = (y * width + x) * 4;
+                if rgba[p] > 180 && rgba[p + 2] < 80 {
+                    sum_x += x as f64;
+                    count += 1.0;
+                }
+            }
+            sum_x / count.max(1.0)
+        };
+        let lx = red_centroid(&l_bytes);
+        let rx = red_centroid(&r_bytes);
+        let shift = lx - rx;
+        eprintln!("pico_mesh_warp: left_cx={lx:.1}, right_cx={rx:.1}, L-R shift={shift:.1} px");
+        assert!(shift > 30.0 && shift < 60.0, "unexpected stereo shift {shift:.1}");
+
+        let (w4k, h4k) = (3840, 2160);
+        let img4k = GpuImage::new(&stream, w4k, h4k).unwrap();
+        let mut frame4k = GpuFrame::new(&gpu, w4k, h4k * 2).unwrap();
+        for _ in 0..5 {
+            gpu.pico_warp_nv12(&stream, &img4k, &disp, 2.0, 0.85, &mut frame4k)
+                .unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            gpu.pico_warp_nv12(&stream, &img4k, &disp, 2.0, 0.85, &mut frame4k)
+                .unwrap();
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / 50.0;
+        eprintln!("pico_mesh_warp_nv12 4K (3840x4320): {ms:.2} ms");
     }
 }

@@ -58,19 +58,26 @@ struct Args {
     /// Where the self-signed certificate is kept between runs.
     #[arg(long, default_value = "runtime/tls")]
     tls_dir: PathBuf,
-    /// Directory with dav2s_{W}x{H}_{fp16,fp32}.onnx.
+    /// Directory with `{depth_model}_{W}x{H}_{fp16,fp32}.onnx`.
     #[arg(long, default_value = "models/depth")]
     models: PathBuf,
+    /// Depth model family prefix (`pico` for Pico mono2stereo FP16, or `dav2s`).
+    #[arg(long, default_value = "pico")]
+    depth_model: String,
     /// Depth model input size, WxH. Larger keeps object outlines tighter
     /// (less stretching beside them) at more GPU time; 518x294 is the light option.
     #[arg(long, default_value = "770x434")]
     depth_size: String,
-    /// Directory with the iw3 mlbw_l2 graphs (scripts/export_iw3_stereo.py):
+    /// Stereo eye synthesis method (`pico`: metric depth + 3D mesh Z-buffer
+    /// projection in CUDA; `iw3`: legacy mlbw_l2 neural backward warp).
+    #[arg(long, value_enum, default_value_t = StereoModeArg::Pico)]
+    stereo_mode: StereoModeArg,
+    /// Directory with the iw3 mlbw_l2 graphs (only used with --stereo-mode iw3):
     /// iw3_mlbw_l2_d{1,2,3}_{depth size}_fields.onnx.
     #[arg(long, default_value = "models/stereo")]
     stereo_models: PathBuf,
     /// Initial divergence: total left-right shift in % of the width.
-    #[arg(long, default_value_t = 0.5)]
+    #[arg(long, default_value_t = 2.0)]
     divergence: f32,
     /// Mute the PC's speakers while a headset is connected (its sound goes
     /// there); clients can change it.
@@ -111,18 +118,57 @@ fn runtime_options(args: &Args) -> Result<RuntimeOptions> {
                 continue;
             }
             match line.split_once('=').map(|(key, value)| (key.trim(), value.trim())) {
-                Some(("ort", path)) => options.dylib = Some(path.into()),
-                Some(("lib", dir)) => options.library_dirs.push(dir.into()),
+                Some(("ort", path)) => {
+                    let candidate = PathBuf::from(path);
+                    if candidate.is_file() {
+                        options.dylib = Some(candidate);
+                    } else {
+                        tracing::debug!(
+                            file = RUNTIME_FILE,
+                            path,
+                            "ignoring missing ort path from runtime.txt (e.g. another OS)"
+                        );
+                    }
+                }
+                Some(("lib", dir)) => {
+                    let candidate = PathBuf::from(dir);
+                    if candidate.is_dir() {
+                        options.library_dirs.push(candidate);
+                    } else {
+                        tracing::debug!(
+                            file = RUNTIME_FILE,
+                            dir,
+                            "ignoring missing lib dir from runtime.txt"
+                        );
+                    }
+                }
                 _ => anyhow::bail!("{RUNTIME_FILE}: expected ort=<file> or lib=<dir>, found {line:?}"),
             }
         }
-        tracing::info!(file = RUNTIME_FILE, "runtime paths");
+        if options.dylib.is_some() || !options.library_dirs.is_empty() {
+            tracing::info!(file = RUNTIME_FILE, "runtime paths");
+        }
     }
     if let Some(ort) = &args.ort {
         options.dylib = Some(ort.clone());
     }
     options.library_dirs.extend(args.lib_dirs.iter().cloned());
     Ok(options)
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum StereoModeArg {
+    Pico,
+    Iw3,
+}
+
+impl From<StereoModeArg> for engines::StereoMode {
+    fn from(mode: StereoModeArg) -> Self {
+        match mode {
+            StereoModeArg::Pico => engines::StereoMode::Pico,
+            StereoModeArg::Iw3 => engines::StereoMode::Iw3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -152,6 +198,8 @@ fn main() -> Result<()> {
     init_runtime(&runtime_options(&args)?)?;
     let engines = engines::load(&engines::EngineOptions {
         models: args.models.clone(),
+        depth_model: args.depth_model.clone(),
+        stereo_mode: args.stereo_mode.into(),
         stereo_models: args.stereo_models.clone(),
         depth_size: engines::parse_size(&args.depth_size)?,
         providers: Provider::parse_list(&args.providers)?,
@@ -185,6 +233,7 @@ fn main() -> Result<()> {
     let _pc_mute = (!args.never_mute_pc)
         .then(|| audio::PcMute::start(controls.clone(), clients.clone()))
         .transpose()?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pipeline = pipeline::Pipeline {
         capture_size: capture.size,
         output: pipeline::Output::Stream {
@@ -197,7 +246,7 @@ fn main() -> Result<()> {
             stream,
         },
         fps: args.fps,
-        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        stop: stop.clone(),
         engine: engines.depth,
         stereo: engines.stereo,
         gpu: engines.gpu,
@@ -234,10 +283,8 @@ fn main() -> Result<()> {
             }
         }
     });
-    // The pipeline threads run until the process ends, and the blocking task
-    // above waits on them: shut down without waiting for it (dropping the
-    // runtime would, forever).
-    runtime.shutdown_background();
+    stop.store(true, std::sync::atomic::Ordering::Release);
     drop(capture);
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     result
 }

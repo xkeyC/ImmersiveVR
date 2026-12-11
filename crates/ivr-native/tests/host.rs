@@ -6,6 +6,8 @@
 //! Needs models/ and an ONNX Runtime with CUDA (runtime/runtime.txt, else
 //! runtime/ort), a CUDA GPU; skipped when models/ is missing.
 
+#![cfg(windows)]
+
 use std::{
     ffi::{c_char, c_void, CString},
     path::{Path, PathBuf},
@@ -141,10 +143,17 @@ fn middle_row(
 #[test]
 fn unity_style_load_run_unload_three_times() {
     let repo = repo();
-    if !repo.join("models/stereo").is_dir() {
+    let has_pico = repo.join("models/depth/pico_770x434_fp16.onnx").is_file();
+    let has_iw3 = repo.join("models/stereo/iw3_mlbw_l2_d1_770x434_fields.onnx").is_file();
+    if !has_pico && !has_iw3 {
         eprintln!("models/ missing: skipped");
         return;
     }
+    let (depth_model, stereo_mode) = if has_pico {
+        ("pico", "pico")
+    } else {
+        ("dav2s", "iw3")
+    };
     // The DLL next to this test's deps directory (target/<profile>/).
     let dll = std::env::current_exe()
         .unwrap()
@@ -163,6 +172,8 @@ fn unity_style_load_run_unload_three_times() {
         "ort": ort,
         "lib_dirs": lib_dirs,
         "models": repo.join("models/depth"),
+        "depth_model": depth_model,
+        "stereo_mode": stereo_mode,
         "stereo_models": repo.join("models/stereo"),
         "synthetic": true,
         "resolution": 1440,

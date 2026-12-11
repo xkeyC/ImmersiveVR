@@ -1,8 +1,8 @@
 // User preferences, kept in IndexedDB so they survive reloads and restarts.
 
 export const DEFAULTS = {
-  divergence: 0.5,     // total left-right shift, % of width (iw3)
-  convergence: 0.5,    // 0 = everything in front of the screen .. 1 = everything behind it
+  divergence: 2.0,     // total left-right shift, % of width (Pico 3D mesh stereo)
+  convergence: 0.5,    // 0 = everything in front of the screen .. 0.5 = Pico auto screen plane .. 1 = behind
   resolution: 1440,
   codec: "hevc",
   distance: 2.5,       // m
@@ -17,9 +17,10 @@ export const DEFAULTS = {
 /**
  * Bumped when a default changes in a way saved settings should pick up:
  * 2 = stronger 3D (divergence 2 -> 3, convergence 0.65 -> 0.5);
- * 3 = divergence 3 -> 0.5 (tried on Quest 3: stronger looks wrong).
+ * 3 = divergence 3 -> 0.5 (tried on Quest 3: stronger looks wrong);
+ * 4 = Pico 3D mesh Z-buffer stereo: clean occlusion allows comfortable divergence 2.0.
  */
-const VERSION = 3;
+const VERSION = 4;
 const RESET_ON_UPGRADE = ["divergence", "convergence"];
 
 /** Settings the server uses (sent to it on every change). */

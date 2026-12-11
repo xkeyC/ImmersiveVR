@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 
 const INPUT: &str = "bgra";
 const OUTPUT: &str = "depth";
+const STATE_INPUT: &str = "prefeature";
+const STATE_OUTPUT: &str = "feature";
 
 /// The exported graphs of one input size, by precision.
 #[derive(Debug, Clone, Default)]
@@ -29,8 +31,19 @@ impl ModelFiles {
     /// `dav2s_{width}x{height}_{fp16,fp32}.onnx` in `dir`, as
     /// `scripts/export_depth.py` names them; at least one must exist.
     pub fn in_dir(dir: &Path, width: usize, height: usize) -> Result<Self> {
+        Self::in_dir_with_prefix(dir, "dav2s", width, height)
+    }
+
+    /// `{prefix}_{width}x{height}_{fp16,fp32}.onnx` in `dir` (e.g. `pico` or
+    /// `dav2s`); at least one precision must exist.
+    pub fn in_dir_with_prefix(
+        dir: &Path,
+        prefix: &str,
+        width: usize,
+        height: usize,
+    ) -> Result<Self> {
         let pick = |precision: &str| {
-            let path = dir.join(format!("dav2s_{width}x{height}_{precision}.onnx"));
+            let path = dir.join(format!("{prefix}_{width}x{height}_{precision}.onnx"));
             path.is_file().then_some(path)
         };
         let files = Self {
@@ -41,7 +54,7 @@ impl ModelFiles {
             return Err(Error::Model {
                 path: dir.to_path_buf(),
                 reason: format!(
-                    "no dav2s_{width}x{height}_{{fp16,fp32}}.onnx here (run scripts/export_depth.py)"
+                    "no {prefix}_{width}x{height}_{{fp16,fp32}}.onnx here"
                 ),
             });
         }
@@ -107,8 +120,8 @@ pub struct ProviderFailure {
     pub reason: String,
 }
 
-/// One Depth-Anything graph loaded on one provider, with its buffers bound
-/// for repeated frames of the model's fixed size.
+/// One depth graph loaded on one provider, with its buffers bound for repeated
+/// frames of the model's fixed size (stateless or recurrent with ConvGRU state).
 pub struct DepthEngine {
     // Dropped before the session: bound values and the allocator they use.
     io: Io,
@@ -117,6 +130,7 @@ pub struct DepthEngine {
     model: PathBuf,
     width: usize,
     height: usize,
+    recurrent: bool,
     depth: Vec<f32>,
     failures: Vec<ProviderFailure>,
 }
@@ -172,20 +186,33 @@ impl DepthEngine {
 
     fn load(provider: Provider, model: &Path, config: &EngineConfig) -> Result<Self> {
         let session = build_session(provider, model, config)?;
-        let (width, height) = check_io(&session, model)?;
+        let spec = check_io(&session, model)?;
+        let recurrent = spec.state_shape.is_some();
         let io = if provider.is_cuda() {
-            Io::Device(DeviceIo::new(&session, config.device_id, width, height)?)
+            Io::Device(DeviceIo::new(
+                &session,
+                config.device_id,
+                spec.width,
+                spec.height,
+                spec.state_shape.as_deref(),
+            )?)
         } else {
-            Io::Host(HostIo::new(&session, width, height)?)
+            Io::Host(HostIo::new(
+                &session,
+                spec.width,
+                spec.height,
+                spec.state_shape.as_deref(),
+            )?)
         };
         Ok(Self {
             io,
             session,
             provider,
             model: model.to_path_buf(),
-            width,
-            height,
-            depth: vec![0.0; width * height],
+            width: spec.width,
+            height: spec.height,
+            recurrent,
+            depth: vec![0.0; spec.width * spec.height],
             failures: Vec::new(),
         })
     }
@@ -198,6 +225,22 @@ impl DepthEngine {
     /// Model input height in pixels.
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    /// Whether the loaded model carries recurrent temporal state (`prefeature`/`feature`).
+    pub fn is_recurrent(&self) -> bool {
+        self.recurrent
+    }
+
+    /// Zeroes recurrent temporal state (no-op for stateless models). Call on scene cuts.
+    pub fn reset_state(&mut self) -> Result<()> {
+        match &mut self.io {
+            Io::Device(io) => io.reset_state(),
+            Io::Host(io) => {
+                io.reset_state();
+                Ok(())
+            }
+        }
     }
 
     pub fn provider(&self) -> Provider {
@@ -238,12 +281,14 @@ impl DepthEngine {
     }
 
     /// Runs `runs` blank frames: autotuning, lazy allocations and CUDA graph
-    /// capture happen here instead of on the first real frames.
+    /// capture happen here instead of on the first real frames. Resets any
+    /// recurrent state afterwards so blank frames do not leak into live video.
     pub fn warmup(&mut self, runs: usize) -> Result<()> {
         let frame = vec![0u8; self.frame_len()];
         for _ in 0..runs {
             self.infer(&frame)?;
         }
+        self.reset_state()?;
         Ok(())
     }
 }
@@ -253,9 +298,15 @@ enum Io {
     Host(HostIo),
 }
 
+struct DeviceState {
+    input_device: Tensor<f32>,
+    zeros_host: Tensor<f32>,
+}
+
 /// CUDA and TensorRT: the input and output are device buffers bound once at
 /// fixed addresses (what a CUDA graph replays). Each frame is copied in, and
-/// the depth out, through host staging tensors.
+/// the depth out, through host staging tensors; optional recurrent state stays
+/// in GPU memory between frames.
 ///
 /// No view over device memory is built with `TensorRefMut::from_raw`: in ort
 /// 2.0.0-rc.13 it tags the memory as CPU (see the root Cargo.toml).
@@ -264,12 +315,19 @@ struct DeviceIo {
     input_host: Tensor<u8>,
     output_host: Tensor<f32>,
     input_device: Tensor<u8>,
+    state: Option<DeviceState>,
     // Last: the device buffers above were allocated by it.
     _allocator: Allocator,
 }
 
 impl DeviceIo {
-    fn new(session: &Session, device_id: u32, width: usize, height: usize) -> Result<Self> {
+    fn new(
+        session: &Session,
+        device_id: u32,
+        width: usize,
+        height: usize,
+        state_shape: Option<&[usize]>,
+    ) -> Result<Self> {
         let memory = MemoryInfo::new(
             AllocationDevice::CUDA,
             device_id as i32,
@@ -288,13 +346,37 @@ impl DeviceIo {
         binding.bind_input(INPUT, &input_device)?;
         binding.bind_output(OUTPUT, output_device)?;
         let host = Allocator::default();
+        let state = match state_shape {
+            Some(shape) => {
+                let mut input_state = Tensor::<f32>::new(&allocator, shape)?;
+                let output_state = Tensor::<f32>::new(&allocator, shape)?;
+                let mut zeros_host = Tensor::<f32>::new(&host, shape)?;
+                zeros_host.extract_tensor_mut().1.fill(0.0);
+                zeros_host.copy_into(&mut input_state)?;
+                binding.bind_input(STATE_INPUT, &input_state)?;
+                binding.bind_output(STATE_OUTPUT, output_state)?;
+                Some(DeviceState {
+                    input_device: input_state,
+                    zeros_host,
+                })
+            }
+            None => None,
+        };
         Ok(Self {
             binding,
             input_host: Tensor::<u8>::new(&host, input_shape)?,
             output_host: Tensor::<f32>::new(&host, output_shape)?,
             input_device,
+            state,
             _allocator: allocator,
         })
+    }
+
+    fn reset_state(&mut self) -> Result<()> {
+        if let Some(state) = &mut self.state {
+            state.zeros_host.copy_into(&mut state.input_device)?;
+        }
+        Ok(())
     }
 
     fn run(&mut self, session: &mut Session, bgra: &[u8], depth: &mut [f32]) -> Result<()> {
@@ -304,8 +386,17 @@ impl DeviceIo {
         outputs
             .get(OUTPUT)
             .ok_or_else(|| Error::Ort(format!("run returned no `{OUTPUT}`")))?
-            .downcast_ref::<TensorValueType<f32>>()?
+            .view()
+            .downcast::<TensorValueType<f32>>()?
             .copy_into(&mut self.output_host)?;
+        if let Some(state) = &mut self.state {
+            outputs
+                .get(STATE_OUTPUT)
+                .ok_or_else(|| Error::Ort(format!("run returned no `{STATE_OUTPUT}`")))?
+                .view()
+                .downcast::<TensorValueType<f32>>()?
+                .copy_into(&mut state.input_device)?;
+        }
         drop(outputs);
         depth.copy_from_slice(self.output_host.extract_tensor().1);
         Ok(())
@@ -317,10 +408,16 @@ impl DeviceIo {
 struct HostIo {
     binding: IoBinding,
     input: Tensor<u8>,
+    state: Option<Tensor<f32>>,
 }
 
 impl HostIo {
-    fn new(session: &Session, width: usize, height: usize) -> Result<Self> {
+    fn new(
+        session: &Session,
+        width: usize,
+        height: usize,
+        state_shape: Option<&[usize]>,
+    ) -> Result<Self> {
         let mut binding = session.create_binding()?;
         let host = MemoryInfo::new(
             AllocationDevice::CPU,
@@ -329,8 +426,28 @@ impl HostIo {
             MemoryType::CPUOutput,
         )?;
         binding.bind_output_to_device(OUTPUT, &host)?;
-        let input = Tensor::<u8>::new(&Allocator::default(), [1, height, width, 4])?;
-        Ok(Self { binding, input })
+        let alloc = Allocator::default();
+        let input = Tensor::<u8>::new(&alloc, [1, height, width, 4])?;
+        let state = match state_shape {
+            Some(shape) => {
+                binding.bind_output_to_device(STATE_OUTPUT, &host)?;
+                let mut tensor = Tensor::<f32>::new(&alloc, shape)?;
+                tensor.extract_tensor_mut().1.fill(0.0);
+                Some(tensor)
+            }
+            None => None,
+        };
+        Ok(Self {
+            binding,
+            input,
+            state,
+        })
+    }
+
+    fn reset_state(&mut self) {
+        if let Some(state) = &mut self.state {
+            state.extract_tensor_mut().1.fill(0.0);
+        }
     }
 
     fn run(&mut self, session: &mut Session, bgra: &[u8], depth: &mut [f32]) -> Result<()> {
@@ -338,11 +455,23 @@ impl HostIo {
         // Binding copies the frame to the provider's device now (DirectML) or
         // refers to it in place (CPU).
         self.binding.bind_input(INPUT, &self.input)?;
+        if let Some(state) = &self.state {
+            self.binding.bind_input(STATE_INPUT, state)?;
+        }
         let outputs = session.run_binding(&self.binding)?;
         let output = outputs
             .get(OUTPUT)
             .ok_or_else(|| Error::Ort(format!("run returned no `{OUTPUT}`")))?;
         depth.copy_from_slice(output.try_extract_tensor::<f32>()?.1);
+        if let Some(state) = &mut self.state {
+            let feat = outputs
+                .get(STATE_OUTPUT)
+                .ok_or_else(|| Error::Ort(format!("run returned no `{STATE_OUTPUT}`")))?;
+            state
+                .extract_tensor_mut()
+                .1
+                .copy_from_slice(feat.try_extract_tensor::<f32>()?.1);
+        }
         Ok(())
     }
 }
@@ -352,7 +481,8 @@ pub(crate) fn build_session(
     model: &Path,
     config: &EngineConfig,
 ) -> Result<Session> {
-    let builder = Session::builder()?.with_optimization_level(GraphOptimizationLevel::Level3)?;
+    let env = crate::runtime::environment()?;
+    let builder = Session::builder(env)?.with_optimization_level(GraphOptimizationLevel::Level3)?;
     let mut builder = match provider {
         Provider::TensorRt => tensorrt(builder, model, config)?,
         Provider::Cuda => cuda(builder, config)?,
@@ -371,12 +501,12 @@ fn tensorrt(
     model: &Path,
     config: &EngineConfig,
 ) -> Result<SessionBuilder> {
-    let trt = ort::ep::TensorRT::default();
-    if !trt.is_available()? {
+    if !ort::ep::TensorRT::is_available()? {
         return Err(Error::Runtime(
             "the loaded ONNX Runtime has no TensorRT provider".into(),
         ));
     }
+    let trt = ort::ep::TensorRT::default();
     let cache = config.trt_cache_dir.clone().unwrap_or_else(|| {
         model
             .parent()
@@ -418,12 +548,12 @@ fn tensorrt(_: SessionBuilder, _: &Path, _: &EngineConfig) -> Result<SessionBuil
 
 #[cfg(feature = "cuda")]
 fn cuda(builder: SessionBuilder, config: &EngineConfig) -> Result<SessionBuilder> {
-    let cuda = ort::ep::CUDA::default();
-    if !cuda.is_available()? {
+    if !ort::ep::CUDA::is_available()? {
         return Err(Error::Runtime(
             "the loaded ONNX Runtime has no CUDA provider".into(),
         ));
     }
+    let cuda = ort::ep::CUDA::default();
     let cuda = cuda
         .with_device_id(config.device_id as i32)
         .with_cuda_graph(config.cuda_graph);
@@ -437,12 +567,12 @@ fn cuda(_: SessionBuilder, _: &EngineConfig) -> Result<SessionBuilder> {
 
 #[cfg(all(feature = "directml", windows))]
 fn directml(builder: SessionBuilder, config: &EngineConfig) -> Result<SessionBuilder> {
-    let dml = ort::ep::DirectML::default();
-    if !dml.is_available()? {
+    if !ort::ep::DirectML::is_available()? {
         return Err(Error::Runtime(
             "the loaded ONNX Runtime has no DirectML provider (it needs the DirectML build)".into(),
         ));
     }
+    let dml = ort::ep::DirectML::default();
     let dml = dml.with_device_id(config.device_id as i32);
     // DirectML supports neither memory patterns nor parallel execution.
     Ok(builder
@@ -458,27 +588,29 @@ fn directml(_: SessionBuilder, _: &EngineConfig) -> Result<SessionBuilder> {
     ))
 }
 
-/// Checks the graph's contract (`bgra` u8 `[1,H,W,4]` -> `depth` f32
-/// `[1,H,W]`, fixed H and W) and returns `(W, H)`.
-fn check_io(session: &Session, model: &Path) -> Result<(usize, usize)> {
+struct IoSpec {
+    width: usize,
+    height: usize,
+    state_shape: Option<Vec<usize>>,
+}
+
+fn find_outlet<'a>(outlets: &'a [ort::value::Outlet], name: &str) -> Option<&'a ort::value::Outlet> {
+    outlets.iter().find(|outlet| outlet.name() == name)
+}
+
+/// Checks the graph's contract:
+/// - stateless: `bgra` u8 `[1,H,W,4]` -> `depth` f32 `[1,H,W]`
+/// - recurrent: `bgra` + `prefeature` f32 `[1,...]` -> `depth` + `feature` f32 `[1,...]`
+fn check_io(session: &Session, model: &Path) -> Result<IoSpec> {
     let bad = |reason: String| Error::Model {
         path: model.to_path_buf(),
         reason,
     };
-    let ([input], [output]) = (session.inputs(), session.outputs()) else {
-        return Err(bad(format!(
-            "expected one input `{INPUT}` and one output `{OUTPUT}`, found {} and {}",
-            session.inputs().len(),
-            session.outputs().len()
-        )));
-    };
-    if input.name() != INPUT || output.name() != OUTPUT {
-        return Err(bad(format!(
-            "expected `{INPUT}` -> `{OUTPUT}`, found `{}` -> `{}`",
-            input.name(),
-            output.name()
-        )));
-    }
+    let input = find_outlet(session.inputs(), INPUT)
+        .ok_or_else(|| bad(format!("missing required input `{INPUT}`")))?;
+    let output = find_outlet(session.outputs(), OUTPUT)
+        .ok_or_else(|| bad(format!("missing required output `{OUTPUT}`")))?;
+
     let (
         ValueType::Tensor {
             ty: input_ty,
@@ -512,7 +644,55 @@ fn check_io(session: &Session, model: &Path) -> Result<(usize, usize)> {
             &output_shape[..]
         )));
     }
-    Ok((width as usize, height as usize))
+
+    let state_shape = match (session.inputs().len(), session.outputs().len()) {
+        (1, 1) => None,
+        (2, 2) => {
+            let state_in = find_outlet(session.inputs(), STATE_INPUT)
+                .ok_or_else(|| bad(format!("2-input model must have `{STATE_INPUT}`")))?;
+            let state_out = find_outlet(session.outputs(), STATE_OUTPUT)
+                .ok_or_else(|| bad(format!("2-output model must have `{STATE_OUTPUT}`")))?;
+            let (
+                ValueType::Tensor {
+                    ty: in_ty,
+                    shape: in_shape,
+                    ..
+                },
+                ValueType::Tensor {
+                    ty: out_ty,
+                    shape: out_shape,
+                    ..
+                },
+            ) = (state_in.dtype(), state_out.dtype())
+            else {
+                return Err(bad("recurrent state input/output must be tensors".into()));
+            };
+            if *in_ty != TensorElementType::Float32
+                || *out_ty != TensorElementType::Float32
+                || in_shape[..] != out_shape[..]
+                || in_shape.is_empty()
+                || in_shape.iter().any(|&d| d <= 0)
+            {
+                return Err(bad(format!(
+                    "`{STATE_INPUT}` / `{STATE_OUTPUT}` must be matching fixed f32 tensors, found {in_ty:?} {:?} / {out_ty:?} {:?}",
+                    &in_shape[..],
+                    &out_shape[..]
+                )));
+            }
+            Some(in_shape.iter().map(|&d| d as usize).collect())
+        }
+        (ni, no) => {
+            return Err(bad(format!(
+                "expected 1 or 2 inputs/outputs (`{INPUT}`[, `{STATE_INPUT}`] -> `{OUTPUT}`[, `{STATE_OUTPUT}`]), found {ni} and {no}"
+            )));
+        }
+    };
+
+    Ok(IoSpec {
+        width: width as usize,
+        height: height as usize,
+        state_shape,
+    })
 }
 
 #[cfg(test)]

@@ -24,6 +24,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows-capture = "2"
 # The version windows-capture uses: its frames' D3D11 interfaces are ours.
 windows = { version = "0.62", features = [
@@ -35,6 +37,11 @@ windows = { version = "0.62", features = [
 ] }
 # PC sound to the headset (process loopback capture).
 wasapi = "0.25"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Wayland ScreenCast portal (org.freedesktop.portal.ScreenCast) for PipeWire capture.
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
+libc = "0.2"
 
 [dev-dependencies]
 # The CPU filter the GPU resize kernel is checked against.
