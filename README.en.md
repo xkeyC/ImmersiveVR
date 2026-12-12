@@ -6,7 +6,7 @@ ImmersiveVR is a **high-performance** real-time 2D-to-3D converter. It turns you
 
 The PC captures the screen and estimates depth for every pixel. It then renders both eyes with [iw3](https://github.com/nagadomi/nunif)'s mlbw_l2 network and encodes them with NVENC straight from GPU memory. The stream travels over your LAN to the headset. There the browser decodes it in hardware with WebCodecs and shows it as an adjustable, curved virtual screen through WebXR compositor layers.
 
-There is also a [PCVR client](#pcvr-client) (Unity + OpenXR). It draws the same conversion straight into a VR scene on the PC, with no video encoding, and works with PC VR runtimes such as SteamVR, Pimax, Virtual Desktop and Quest Link.
+There is also a native [PCVR client](#pcvr-client-and-android-openxr-apk) (`ivr-pcvr`, Rust + OpenXR + Vulkan, for Windows and Linux, with zero Unity dependency) and a standalone Android OpenXR APK client (`android/`).
 
 ## Features
 
@@ -253,24 +253,19 @@ IVR_DEPTH_MODEL_DIR=models/depth IVR_STEREO_MODEL_DIR=models/stereo ORT_DYLIB_PA
   cargo test --release --workspace
 ```
 
-### PCVR client
+### PCVR client and Android OpenXR APK
 
-1. Build the native library: `cargo build --release -p ivr-native` (`target/release/ivr_native.dll`, the pipeline behind a C API).
-2. Open `unity/` in Unity 6.6 (6000.6.4f1); the scene is `Assets/ImmersiveVR/Scenes/Desktop3D`.
-3. Press Play to run it in the headset. Each Play loads a copy of `ivr_native.dll` and unloads it afterwards, so Rust rebuilds need no editor restart. **ImmersiveVR → Play Mode Runtime** picks the OpenXR runtime for Play mode (kept across editor restarts).
-4. **ImmersiveVR → Build Release** builds the release player into `target/unity/ImmersiveVR/`.
-
-`cargo test --release -p ivr-native` runs the whole pipeline the way Unity loads it (restricted DLL search, repeated load and unload).
+- **Native PCVR client (Windows & Linux, no Unity)**: `cargo build --release -p ivr-pcvr` produces `target/release/ivr-pcvr` (`ivr-pcvr.exe` on Windows), rendering directly via OpenXR + Vulkan on SteamVR, VDXR, Meta Link, Monado, WiVRn, or ALVR. See [docs/openxr-clients.md](docs/openxr-clients.md).
+- **Standalone Android OpenXR APK (Quest / PICO / Android XR)**: run `./scripts/build_android_apk.sh release` to build `android/app/build/outputs/apk/release/app-release.apk`.
 
 ### Packaging a release
 
 ```bash
-cargo build --release -p immersive-vr -p ivr-native
-# Unity: ImmersiveVR > Build Release
-python scripts/package_release.py --version 0.0.1
+cargo build --release -p immersive-vr -p ivr-pcvr
+python scripts/package_release.py --version 0.0.2 --only programs
 ```
 
-This writes the four zips of the [Download](#1-download) table to `target/dist/`. The runtime libraries are collected in the directory order of `runtime/runtime.txt`, the same rule the programs load them by; `--only programs,models,runtime,tensorrt` packs a subset.
+Writes platform program archives (Windows `.zip` / Linux `.tar.gz`) to `target/dist/`; `--only programs,models,runtime,tensorrt` selects subsets.
 
 Development tools:
 - `--synthetic` streams a moving test pattern instead of the screen, for throughput measurements.
@@ -283,12 +278,14 @@ Development tools:
 
 | Path | Contents |
 |---|---|
-| `crates/immersive-vr` | The server: capture, pipeline, CUDA kernels (`kernels.cu`), NVENC, sound, HTTPS / WebSocket. `web/` is the client, embedded at build time |
-| `crates/depth-infer` | ONNX Runtime inference: depth, mlbw stereo fields, depth normalization and smoothing |
-| `crates/ivr-native` | The pipeline as a native library (`ivr_native.dll`), called in-process by the PCVR client |
-| `unity/` | The PCVR client (Unity 6.6 + OpenXR + XR Interaction Toolkit) |
-| `scripts/` | Model export, ONNX Runtime download, test tools |
-| `docs/` | Research notes |
+| `crates/immersive-vr` | The server: capture (WGC / Linux DRM-KMS & PipeWire), pipeline, CUDA kernels (`kernels.cu`), NVENC, sound, HTTPS / WebSocket, and `ivr-kms-fd`. `web/` is embedded at build time |
+| `crates/depth-infer` | ONNX Runtime inference: Pico / DAV2S depth, mlbw stereo fields, depth normalization and smoothing |
+| `crates/ivr-xr-core` | Shared OpenXR + Vulkan stereo renderer, HDR mapping, compositor layers, input, and VR UI panel |
+| `crates/ivr-pcvr` | Native PCVR client (Windows & Linux, OpenXR + Vulkan, no Unity dependency) |
+| `crates/ivr-android` | Android OpenXR native library (MediaCodec + AAudio + OpenXR) |
+| `android/` | Android OpenXR APK project (Quest / PICO / Android XR) |
+| `scripts/` | Model export, ONNX Runtime download, release packaging, and E2E verification scripts |
+| `docs/` | Design docs and research notes |
 
 ## Acknowledgements
 
@@ -297,7 +294,7 @@ Development tools:
 - [Sunshine](https://github.com/LizardByte/Sunshine) (LizardByte): ideas for low-latency encoder settings and frame pacing.
 - [ONNX Runtime](https://github.com/microsoft/onnxruntime) and [ort](https://github.com/pykeio/ort): inference.
 - [moq-nvenc](https://crates.io/crates/moq-nvenc) (derived from [nvidia-video-codec-sdk](https://github.com/ViliamVadocz/nvidia-video-codec-sdk)) and [cudarc](https://github.com/coreylowman/cudarc): NVENC and CUDA bindings.
-- [Unity](https://unity.com/)'s OpenXR Plugin and XR Interaction Toolkit: the PCVR client.
+- [Khronos OpenXR](https://www.khronos.org/openxr/), `openxrs`, and `ash`: native PCVR and Android OpenXR clients.
 - [windows-capture](https://github.com/NiiightmareXD/windows-capture), [wasapi-rs](https://github.com/HEnquist/wasapi-rs), [axum](https://github.com/tokio-rs/axum) and the rest of the Rust ecosystem.
 
 ## License

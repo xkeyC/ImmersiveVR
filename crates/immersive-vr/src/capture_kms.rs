@@ -1767,10 +1767,14 @@ mod tests {
 
     #[test]
     fn headless_nvidia_egl_gl_cuda_interop_initializes() {
-        let ctx = match cudarc::driver::CudaContext::new(0) {
-            Ok(c) => c,
-            Err(e) => {
+        let ctx = match std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)) {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
                 eprintln!("skipping EGL/CUDA test (no CUDA GPU): {e:?}");
+                return;
+            }
+            Err(_) => {
+                eprintln!("skipping EGL/CUDA test (libcuda not available)");
                 return;
             }
         };

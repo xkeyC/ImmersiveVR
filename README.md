@@ -6,7 +6,7 @@ ImmersiveVR 是一个**高性能**的实时 2D 转 3D 方案：把 Windows 桌�
 
 PC 采集屏幕后估计每个像素的深度，用 [iw3](https://github.com/nagadomi/nunif) 的 mlbw_l2 网络在 PC 上渲染出左右两只眼的画面，再用 NVENC 直接从显存编码，通过局域网发给头显。头显浏览器用 WebCodecs 硬件解码，再通过 WebXR 合成层显示成一块可调的虚拟曲面屏。
 
-另有 [PCVR 客户端](#pcvr-客户端)（Unity + OpenXR）：同一套转换在 PC 上直接画进 VR 场景，不经过视频编码，可配合 SteamVR、Pimax、Virtual Desktop、Quest Link 等 PC 端 VR 运行时使用。
+另有原生 [PCVR 客户端](#pcvr-客户端)（Rust + OpenXR + Vulkan，`ivr-pcvr`，支持 Windows 与 Linux）及独立 Android OpenXR APK 客户端（`android/`），不再依赖 Unity。
 
 ## 特性
 
@@ -249,24 +249,19 @@ IVR_DEPTH_MODEL_DIR=models/depth IVR_STEREO_MODEL_DIR=models/stereo ORT_DYLIB_PA
   cargo test --release --workspace
 ```
 
-### PCVR 客户端
+### PCVR 客户端与 Android OpenXR APK
 
-1. 编译原生库：`cargo build --release -p ivr-native`（产物 `target/release/ivr_native.dll`，即整条流水线的 C 接口）。
-2. 用 Unity 6.6（6000.6.4f1）打开 `unity/`，场景是 `Assets/ImmersiveVR/Scenes/Desktop3D`。
-3. 在编辑器里按 Play 即可在头显里运行。每次 Play 加载的都是 `ivr_native.dll` 的副本，退出 Play 时会卸载，所以重新编译 Rust 代码后不需要重启编辑器。菜单 **ImmersiveVR → Play Mode Runtime** 选择 Play 时用哪个 OpenXR 运行时（重启编辑器后保留）。
-4. 菜单 **ImmersiveVR → Build Release** 生成正式版，输出到 `target/unity/ImmersiveVR/`。
-
-`cargo test --release -p ivr-native` 会模拟 Unity 的加载方式（受限的 DLL 搜索路径、反复加载和卸载），完整运行一遍整条流水线。
+- **原生 PCVR 客户端（Windows / Linux，无 Unity 依赖）**：`cargo build --release -p ivr-pcvr`，产物为 `target/release/ivr-pcvr`（Windows 为 `ivr-pcvr.exe`），直接通过 OpenXR + Vulkan 接入 SteamVR / VDXR / Meta Link / Monado / WiVRn / ALVR。详见 [docs/openxr-clients.md](docs/openxr-clients.md)。
+- **Android OpenXR APK 客户端（Quest / PICO / Android XR）**：运行 `./scripts/build_android_apk.sh release`，产物位于 `android/app/build/outputs/apk/release/app-release.apk`。
 
 ### 打包发布
 
 ```bash
-cargo build --release -p immersive-vr -p ivr-native
-# Unity：ImmersiveVR → Build Release
-python scripts/package_release.py --version 0.0.1
+cargo build --release -p immersive-vr -p ivr-pcvr
+python scripts/package_release.py --version 0.0.2 --only programs
 ```
 
-在 `target/dist/` 生成[下载](#1-下载)表里的四个 zip。运行库按 `runtime/runtime.txt` 里的目录顺序收集，和程序加载它们的规则一致；用 `--only programs,models,runtime,tensorrt` 可以只打包其中几个。
+在 `target/dist/` 生成对应平台的程序压缩包（Windows `.zip` / Linux `.tar.gz`），支持 `--only programs,models,runtime,tensorrt`。
 
 开发工具：
 - `--synthetic` 用一张移动的测试图代替屏幕，用来测试处理能力。
@@ -279,12 +274,14 @@ python scripts/package_release.py --version 0.0.1
 
 | 路径 | 内容 |
 |---|---|
-| `crates/immersive-vr` | 主程序：采集、流水线、CUDA 核函数（`kernels.cu`）、NVENC、声音、HTTPS / WebSocket 服务；`web/` 是网页端，编译时嵌入程序 |
-| `crates/depth-infer` | ONNX Runtime 推理：深度、mlbw 立体字段、深度归一化与平滑 |
-| `crates/ivr-native` | 流水线的原生库（`ivr_native.dll`），供 PCVR 客户端在进程内调用 |
-| `unity/` | PCVR 客户端（Unity 6.6 + OpenXR + XR Interaction Toolkit） |
-| `scripts/` | 模型导出、ONNX Runtime 下载、测试工具 |
-| `docs/` | 研究笔记 |
+| `crates/immersive-vr` | 主程序：采集（WGC / Linux DRM-KMS & PipeWire）、流水线、CUDA 核函数（`kernels.cu`）、NVENC、声音、HTTPS / WebSocket 服务与 `ivr-kms-fd`；`web/` 是网页端，编译时嵌入程序 |
+| `crates/depth-infer` | ONNX Runtime 推理：Pico / DAV2S 深度、mlbw 立体字段、深度归一化与平滑 |
+| `crates/ivr-xr-core` | 共享 OpenXR + Vulkan 立体渲染、HDR 映射、合成层、交互与 VR 面板 |
+| `crates/ivr-pcvr` | 原生 PCVR 客户端（Windows / Linux，OpenXR + Vulkan，无 Unity 依赖） |
+| `crates/ivr-android` | Android OpenXR 原生库（MediaCodec 硬解 + AAudio + OpenXR） |
+| `android/` | Android OpenXR APK 工程（Quest / PICO / Android XR） |
+| `scripts/` | 模型导出、ONNX Runtime 下载、发布打包与 E2E 校验脚本 |
+| `docs/` | 设计文档与研究笔记 |
 
 ## 致谢
 
@@ -293,7 +290,7 @@ python scripts/package_release.py --version 0.0.1
 - [Sunshine](https://github.com/LizardByte/Sunshine)（LizardByte）：低延迟编码参数和帧节奏的思路。
 - [ONNX Runtime](https://github.com/microsoft/onnxruntime) 与 [ort](https://github.com/pykeio/ort)：模型推理。
 - [moq-nvenc](https://crates.io/crates/moq-nvenc)（源自 [nvidia-video-codec-sdk](https://github.com/ViliamVadocz/nvidia-video-codec-sdk)）与 [cudarc](https://github.com/coreylowman/cudarc)：NVENC 与 CUDA 绑定。
-- [Unity](https://unity.com/) 的 OpenXR Plugin 与 XR Interaction Toolkit：PCVR 客户端。
+- [Khronos OpenXR](https://www.khronos.org/openxr/)、`openxrs` 与 `ash`：原生 PCVR 与 Android OpenXR 客户端。
 - [windows-capture](https://github.com/NiiightmareXD/windows-capture)、[wasapi-rs](https://github.com/HEnquist/wasapi-rs)、[axum](https://github.com/tokio-rs/axum) 等 Rust 生态项目。
 
 ## 许可证

@@ -997,22 +997,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ivr-native"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cudarc",
- "depth-infer",
- "immersive-vr",
- "libloading 0.9.0",
- "serde",
- "serde_json",
- "tracing",
- "tracing-subscriber",
- "windows",
-]
-
-[[package]]
 name = "ivr-pcvr"
 version = "0.1.0"
 dependencies = [

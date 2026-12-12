@@ -707,11 +707,17 @@ mod tests {
         );
     }
 
+    fn try_cuda_context() -> Option<std::sync::Arc<CudaContext>> {
+        std::panic::catch_unwind(|| CudaContext::new(0))
+            .ok()
+            .and_then(Result::ok)
+    }
+
     /// The resize kernel against fast_image_resize's bilinear convolution
     /// (what the CPU path used). Needs a CUDA GPU; skipped without one.
     #[test]
     fn resize_matches_the_cpu_filter() {
-        let Ok(context) = CudaContext::new(0) else {
+        let Some(context) = try_cuda_context() else {
             eprintln!("no CUDA device: skipped");
             return;
         };
@@ -762,7 +768,7 @@ mod tests {
     /// clean Z-buffer occlusion, and 4K throughput.
     #[test]
     fn pico_mesh_warp_parallax_and_occlusion() {
-        let Ok(context) = CudaContext::new(0) else {
+        let Some(context) = try_cuda_context() else {
             eprintln!("no CUDA device: skipped");
             return;
         };
@@ -852,7 +858,7 @@ mod tests {
     /// row-to-row contour continuity (zero sawtooth ripples).
     #[test]
     fn pico_mesh_warp_disocclusion_symmetry_and_clean_bg() {
-        let Ok(context) = CudaContext::new(0) else {
+        let Some(context) = try_cuda_context() else {
             eprintln!("no CUDA device: skipped");
             return;
         };

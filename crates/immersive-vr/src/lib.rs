@@ -1,10 +1,10 @@
-//! ImmersiveVR: the Windows desktop as real-time stereo 3D.
+//! ImmersiveVR: the Windows / Linux desktop as real-time stereo 3D.
 //!
-//! capture (WGC, into CUDA) -> depth (Depth-Anything-V2-Small) -> iw3
-//! mlbw_l2 fields -> both eyes rendered on the GPU. From there the frames go
-//! either to NVENC and a WebSocket for a WebXR browser (the `immersive-vr`
-//! binary), or, as RGBA eye images, to an in-process consumer such as the
-//! Unity plugin (`ivr-native`).
+//! capture (WGC on Windows, DRM/KMS or PipeWire on Linux, into CUDA) -> depth
+//! (Pico FP16 or Depth-Anything-V2-Small) -> stereo eyes rendered on the GPU.
+//! From there the frames go either to NVENC and a WebSocket for the Android
+//! OpenXR APK / WebXR browser (`immersive-vr`), or, as RGBA eye images, to the
+//! native OpenXR + Vulkan PCVR client (`ivr-pcvr`).
 
 pub mod audio;
 pub mod capture;

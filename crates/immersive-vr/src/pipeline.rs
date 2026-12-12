@@ -281,7 +281,7 @@ pub enum Output {
         chunks: broadcast::Sender<Arc<Chunk>>,
         stream: watch::Sender<Option<Arc<StreamInfo>>>,
     },
-    /// Both eyes as RGBA images for an in-process consumer (the Unity plugin).
+    /// Both eyes as RGBA images for an in-process consumer (`ivr-pcvr`).
     Eyes(Arc<EyeOutput>),
 }
 

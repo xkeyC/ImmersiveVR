@@ -1,0 +1,164 @@
+name: Runtime Release (Windows CUDA 13 + TensorRT 10)
+
+on:
+  push:
+    tags:
+      - "runtime-v*"
+    branches:
+      - "ci/**"
+    paths:
+      - ".github/workflows/runtime-release.yml"
+      - "scripts/fetch_onnxruntime.py"
+      - "scripts/package_release.py"
+      - "scripts/verify_release.py"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Runtime release version (without 'runtime-v' prefix, e.g. 0.0.2)"
+        required: true
+        default: "0.0.2"
+        type: string
+      publish_release:
+        description: "Publish GitHub Release runtime-v<version>"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  package-windows-runtime:
+    name: Windows x64 CUDA 13 + cuDNN 9 + TensorRT 10
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Resolve version and publish mode
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}" -replace '^runtime-v', ''
+            $publish = "true"
+          } elseif ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ inputs.version }}"
+            $publish = "${{ inputs.publish_release }}".ToLower()
+          } else {
+            $ver = "0.0.2"
+            $publish = "false"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Runtime version: $ver (publish_release=$publish)"
+
+      - name: Fetch pinned ONNX Runtime 1.30.0 GPU (CUDA 13)
+        shell: pwsh
+        run: |
+          python scripts/fetch_onnxruntime.py
+          # Extract ORT LICENSE / ThirdPartyNotices from the cached wheel if present.
+          python -c "
+          import zipfile
+          from pathlib import Path
+          ort_dir = Path('runtime/ort')
+          wheels = list(Path('target/ort-cache').glob('onnxruntime_gpu-*.whl'))
+          if wheels:
+              with zipfile.ZipFile(wheels[0]) as zf:
+                  for name in zf.namelist():
+                      low = name.lower()
+                      if low.endswith('/license') or low.endswith('license.txt'):
+                          (ort_dir / 'LICENSE').write_bytes(zf.read(name))
+                      elif low.endswith('thirdpartynotices.txt'):
+                          (ort_dir / 'ThirdPartyNotices.txt').write_bytes(zf.read(name))
+          "
+
+      - name: Install NVIDIA CUDA 13 + cuDNN 9 + TensorRT 10 (cu13) wheels
+        shell: pwsh
+        run: |
+          python -m venv .rt-venv
+          .rt-venv\Scripts\python.exe -m pip install --upgrade pip
+          .rt-venv\Scripts\python.exe -m pip install --no-cache-dir `
+            --extra-index-url https://pypi.nvidia.com `
+            "nvidia-cuda-runtime>=13,<14" `
+            "nvidia-cublas>=13,<14" `
+            "nvidia-cuda-nvrtc>=13,<14" `
+            "nvidia-cufft" `
+            "nvidia-cudnn-cu13" `
+            "tensorrt-cu13-libs>=10,<11" `
+            pefile
+          .rt-venv\Scripts\python.exe -m pip list
+
+      - name: Package runtime and TensorRT zip archives
+        shell: pwsh
+        run: |
+          python scripts/package_release.py `
+            --version "${{ steps.meta.outputs.version }}" `
+            --only runtime,tensorrt `
+            --search-dir .rt-venv\Lib\site-packages
+
+      - name: Verify packaged DLLs, PE imports, and ORT dynamic load
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          .rt-venv\Scripts\python.exe scripts/verify_release.py windows-runtime `
+            "target/dist/ImmersiveVR-runtime-v$ver-windows-x64.zip" `
+            "target/dist/ImmersiveVR-runtime-tensorrt-v$ver-windows-x64.zip"
+
+      - name: Generate release notes and checksums
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $rtZip = "target/dist/ImmersiveVR-runtime-v$ver-windows-x64.zip"
+          $trtZip = "target/dist/ImmersiveVR-runtime-tensorrt-v$ver-windows-x64.zip"
+          $rtHash = (Get-FileHash $rtZip -Algorithm SHA256).Hash.ToLower()
+          $trtHash = (Get-FileHash $trtZip -Algorithm SHA256).Hash.ToLower()
+          $pkgList = .rt-venv\Scripts\python.exe -m pip list | Select-String -Pattern "nvidia|tensorrt|onnx" | Out-String
+          $notes = @"
+          GPU runtime libraries for ImmersiveVR on Windows x64 (CUDA 13 + cuDNN 9 + TensorRT 10).
+          Unpack into the same folder as ``immersive-vr.exe`` / ``ivr-pcvr.exe`` (everything lands under ``runtime/ort/``).
+
+          Windows x64 的 GPU 运行时库（CUDA 13 + cuDNN 9 + TensorRT 10）。解压到与 ``immersive-vr.exe`` / ``ivr-pcvr.exe`` 相同的目录即可（所有文件自动落在 ``runtime/ort/`` 下）。
+
+          - **``ImmersiveVR-runtime-v$ver-windows-x64.zip``** (required / 必需): ONNX Runtime 1.30.0 (CUDA 13), CUDA 13 runtime/cuBLAS/cuFFT/NVRTC, cuDNN 9.
+          - **``ImmersiveVR-runtime-tensorrt-v$ver-windows-x64.zip``** (optional / 可选, RTX 20 / 30 / 40 / 50): TensorRT 10 (CUDA 13) for faster FP16 depth inference.
+
+          ### Included Package Versions
+          ``````text
+          $($pkgList.Trim())
+          ``````
+
+          ### SHA-256
+          ``````text
+          $rtHash  ImmersiveVR-runtime-v$ver-windows-x64.zip
+          $trtHash  ImmersiveVR-runtime-tensorrt-v$ver-windows-x64.zip
+          ``````
+          "@
+          Set-Content -Path target/dist/runtime-release-notes.md -Value $notes -Encoding UTF8
+          Get-Content target/dist/runtime-release-notes.md
+
+      - name: Publish GitHub Release runtime-v<version>
+        if: steps.meta.outputs.publish == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "runtime-v$ver"
+          $rtZip = "target/dist/ImmersiveVR-runtime-v$ver-windows-x64.zip"
+          $trtZip = "target/dist/ImmersiveVR-runtime-tensorrt-v$ver-windows-x64.zip"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $rtZip $trtZip --clobber
+            gh release edit $tag --notes-file target/dist/runtime-release-notes.md --latest=false
+          } else {
+            gh release create $tag $rtZip $trtZip `
+              --title "ImmersiveVR Runtime v$ver (Windows x64, CUDA 13 + TensorRT 10)" `
+              --notes-file target/dist/runtime-release-notes.md `
+              --latest=false
+          }
