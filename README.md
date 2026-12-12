@@ -2,30 +2,32 @@
 
 中文 | [English](README.en.md)
 
-ImmersiveVR 是一个**高性能**的实时 2D 转 3D 方案：把 Windows 桌面实时转成立体 3D，串流到 Meta Quest 等 VR 头显，在浏览器里观看，头显上不用装任何应用。从采集、深度估计、立体生成到编码全程在显卡上完成，在 1440p 和 4K 下都能稳定输出每秒 60 帧，而且每一帧都是重新计算的 3D 画面，从采集到编码完成只需约 8–10 ms（RTX 4090 实测，见[性能](#性能)）。
+ImmersiveVR 是一个**高性能**的实时 2D 转 3D 方案：把 Windows / Linux 桌面实时转成立体 3D，通过局域网串流到 PICO、Meta Quest 等 VR 头显（支持原生 **Android OpenXR APK** 或免安装 **WebXR 浏览器**），或直接通过原生 **OpenXR PCVR 客户端（`ivr-pcvr`）**渲染到头显。从采集、深度估计、立体生成到编码全程在显卡上完成，支持 1440p / 4K 高帧率与 **HDR10** 串流，每一帧都是重新计算的 3D 画面，从采集到编码完成只需约 8–10 ms（RTX 4090 实测，见[性能](#性能)）。
 
-PC 采集屏幕后估计每个像素的深度，用 [iw3](https://github.com/nagadomi/nunif) 的 mlbw_l2 网络在 PC 上渲染出左右两只眼的画面，再用 NVENC 直接从显存编码，通过局域网发给头显。头显浏览器用 WebCodecs 硬件解码，再通过 WebXR 合成层显示成一块可调的虚拟曲面屏。
+PC 采集屏幕后默认使用 **Pico 循环时序 FP16 深度模型（1024×576）+ CUDA 3D 扫描线网格立体渲染**（也可切换传统的 Depth-Anything-V2-Small + [iw3](https://github.com/nagadomi/nunif) mlbw_l2），再用 NVENC 直接从显存编码（支持 H.265 / AV1 与 10-bit HDR10），通过局域网发给头显。
 
-另有原生 [PCVR 客户端](#pcvr-客户端)（Rust + OpenXR + Vulkan，`ivr-pcvr`，支持 Windows 与 Linux）及独立 Android OpenXR APK 客户端（`android/`），不再依赖 Unity。
+三端客户端均基于纯 Rust（不再依赖 Unity）：
+- **Android OpenXR APK**（`ImmersiveVR-v0.0.2-android-openxr.apk`）：基于 OpenXR + Vulkan + MediaCodec 硬解 + AAudio，高分辨率与 HDR10 场景下体验优于浏览器，支持 PICO / Quest / Android XR。
+- **WebXR 网页端**：头显浏览器打开即可观看，无需安装应用。
+- **原生 [PCVR 客户端](#pcvr-客户端)**（`ivr-pcvr`）：Rust + OpenXR + Vulkan，支持 Windows 与 Linux，不经过视频编码，可配合 SteamVR、VDXR、Pimax、Meta Link、Monado、WiVRn、ALVR 等运行时使用。
 
 ## 特性
 
-- **实时 2D 转 3D**：使用 Depth-Anything-V2-Small 估计深度，再用 iw3 的 mlbw_l2 生成立体画面，每一帧都会重新计算。转换后的物体轮廓清晰，不会出现重影。
-- **高性能，全程在显卡上**：采集（D3D11 → CUDA）、缩放、深度和立体模型（TensorRT）、左右眼渲染（CUDA 核函数）、编码（NVENC）都在显存里完成。在 1440p 下，每秒 60 帧都是新生成的画面。
-- **低延迟**：编码参数参考了 [Sunshine](https://github.com/LizardByte/Sunshine)，每帧的数据量都控制在一帧时间内能传完；关键帧只在需要时才发送，不会周期性地出现流量突增。客户端来不及处理时，服务端会主动丢弃积压的帧，尽快追上最新画面。本机实测从采集到显示约 12–15 ms。
-- **画面平稳**：即使显示器刷新率很高（例如 4K 240 Hz），程序也会按固定的 60 Hz 节奏取最新的一帧。头显支持时会自动把刷新率设为 120 Hz，让每一帧的显示时长保持一致。
-- **声音**：电脑的声音会同步传到头显，几乎不增加延迟。串流时还可以让电脑扬声器静音（默认开启）。
-- **在 VR 里调整**：可以调整传输分辨率（1080p / 1440p / 2160p）、编码（H.265 / AV1）、立体强度、会聚、屏幕距离、宽度、曲率和高度，透视模式下还能调背景透明度。所有设置都会自动保存。
-- **透视**：设备支持时，可以在看得见真实房间的环境里观看虚拟屏幕。
-- **可安装为应用**：网页支持 PWA，可以安装到头显的应用列表里。
+- **实时 2D 转 3D**：默认采用 Pico 时序稳定 FP16 深度模型（默认 `1024×576`，支持 `--depth-size` 覆盖）与 CUDA 连续 3D 网格立体投影，轮廓自然无重影；同时保留 `dav2s` + `iw3 mlbw_l2` 模式可选。
+- **跨平台零拷贝 GPU 流水线**：支持 **Windows**（WGC D3D11 → CUDA）与 **Linux**（零拷贝 DRM/KMS `ivr-kms-fd` 与 Wayland PipeWire 回退，EGL/GL → CUDA）。缩放、深度推理（TensorRT / CUDA）、左右眼渲染（CUDA 核函数）和编码（NVENC）全程留在显存。
+- **HDR10 采集、编码与显示**：PC 处于 HDR 模式时自动启用 10-bit HDR10 串流，OpenXR 客户端内置基于 ITU-R BT.2446 Method A 的可校准 PQ 亮度映射（支持手动调节最低 / 最高亮度 0–1000 nits），也可一键切换固定 BT.2390 的 HDR→SDR 色调映射。
+- **低延迟与稳帧**：编码参数参考 [Sunshine](https://github.com/LizardByte/Sunshine)，按需关键帧无周期性码率突增；支持 VR 面板切换采集刷新率（默认匹配头显当前刷新率，支持 30 / 60 / 120 / 144 / 240 Hz）。
+- **声音同步**：Windows（WASAPI）与 Linux（PipeWire/PulseAudio）均可把电脑声音低延迟同步到头显，支持串流时自动静音电脑扬声器（默认开启）。
+- **在 VR 里调整并持久化**：支持调节传输分辨率（1080p / 1440p / 2160p）、刷新率、编码（H.265 / AV1）、HDR 开关与亮度区间、立体强度、会聚、屏幕距离 / 宽度 / 曲率 / 高度、透视背景透明度、9 键数字键盘等；所有设置自动持久化。
+- **透视**：设备支持时，可在真实房间环境中观看虚拟 3D 屏幕。
 
 ## 系统要求
 
 | | 要求 |
 |---|---|
-| 系统 | Windows 10 2004 及以上 / Windows 11（64 位） |
-| 显卡 | NVIDIA RTX 20 系列或更新（AV1 编码需要 RTX 40 系列），驱动 550 或更新 |
-| 头显 | Meta Quest 3 / 3S（Meta Quest 浏览器）；其他支持 WebXR 和 WebCodecs（能硬件解码 H.265 或 AV1）的头显浏览器，理论上也可以使用 |
+| 系统 | Windows 10 2004+ / Windows 11 (x64)，或 Linux (x86_64，Wayland / X11；推荐配合 `ivr-kms-fd` 零拷贝采集) |
+| 显卡 | NVIDIA RTX 20 系列或更新（AV1 编码需要 RTX 40 系列），支持 CUDA 13 的驱动 |
+| 头显 | PICO 4 / 4 Ultra、Meta Quest 3 / 3S 或其他 Android OpenXR 一体机（推荐使用原生 APK，也可用 WebXR 浏览器）；或任意 OpenXR PCVR 头显 |
 | 网络 | PC 与头显在同一局域网。推荐 PC 用有线连接，头显用 Wi-Fi 6/6E |
 
 ## 使用说明
@@ -36,33 +38,42 @@ PC 采集屏幕后估计每个像素的深度，用 [iw3](https://github.com/nag
 
 | Release | 文件 | 内容 | 需要吗 |
 |---|---|---|---|
-| [程序 v0.0.1](../../releases/tag/v0.0.1) | `ImmersiveVR-v0.0.1-windows-x64.zip` | `immersive-vr.exe`（网页串流）和 `ImmersiveVR.exe`（PCVR 客户端） | 必需 |
-| [模型 models-v0.0.1](../../releases/tag/models-v0.0.1) | `ImmersiveVR-models-v0.0.1.zip` | `models/depth/`（Depth-Anything-V2-Small，770×434）、`models/stereo/`（iw3 mlbw_l2 三个强度档） | 必需 |
-| [运行库 runtime-v0.0.1](../../releases/tag/runtime-v0.0.1) | `ImmersiveVR-runtime-v0.0.1-windows-x64.zip` | `runtime/ort/`：ONNX Runtime 1.30（CUDA 12 版）、CUDA 12、cuDNN 9 | 必需 |
-| | `ImmersiveVR-runtime-tensorrt-v0.0.1-windows-x64.zip` | `runtime/ort/`：TensorRT 10（RTX 20 / 30 / 40 / 50 系列） | 推荐 |
+| [程序 v0.0.2](../../releases/tag/v0.0.2) | `ImmersiveVR-v0.0.2-windows-x64.zip` | Windows：`immersive-vr.exe`（串流服务端）和 `ivr-pcvr.exe`（原生 PCVR 客户端）+ VC++ 运行库 | Windows 必需 |
+| | `ImmersiveVR-v0.0.2-linux-x64.tar.gz` | Linux：`immersive-vr`、`ivr-kms-fd`（DRM/KMS 零拷贝采集辅助程序）、`ivr-pcvr` | Linux 必需 |
+| | `ImmersiveVR-v0.0.2-android-openxr.apk` | 一体机原生 OpenXR APK 客户端（PICO / Quest / Android XR，高分辨率 + HDR10 推荐） | 一体机推荐 |
+| [模型 models-v0.0.2](../../releases/tag/models-v0.0.2) | `ImmersiveVR-models-v0.0.2.zip` | `models/depth/`（Pico `1024×576` & `770×434` FP16、Depth-Anything-V2-Small）、`models/stereo/`（iw3 mlbw_l2） | 必需 |
+| [运行库 runtime-v0.0.2](../../releases/tag/runtime-v0.0.2) | `ImmersiveVR-runtime-v0.0.2-windows-x64.zip` | Windows `runtime/ort/`：ONNX Runtime 1.30.0（CUDA 13）、CUDA 13、cuDNN 9 | Windows 必需 |
+| | `ImmersiveVR-runtime-tensorrt-v0.0.2-windows-x64.zip` | Windows `runtime/ort/`：TensorRT 10.16（CUDA 13，RTX 20 / 30 / 40 / 50 系列） | Windows 推荐 |
 
-TensorRT 包是可选的。不安装时程序会自动改用 CUDA，同样能稳定在 60 帧；安装后深度和立体模型的速度约提高 2 倍，显卡负载也更低。首次使用 TensorRT 时需要为你的显卡构建引擎，大约要几分钟，之后会直接读取 `models/` 下的缓存。
+TensorRT 包是可选的。不安装时程序会自动改用 CUDA，同样能稳定运行；安装后深度推理速度约提高 2 倍，显卡负载更低。首次使用 TensorRT 时需要为你的显卡构建引擎，大约要几分钟，之后会直接读取 `models/` 下的缓存。Linux 用户可运行 `python3 scripts/fetch_onnxruntime.py` 或使用系统已安装的 CUDA 13 / cuDNN 9 / TensorRT 10 与 `ORT_DYLIB_PATH`。
 
 模型和运行库很少变化，以后升级时通常只需要更换程序包。
 
-解压后的目录：
+解压后的目录（以 Windows 为例）：
 
 ```
 ImmersiveVR/
-├─ immersive-vr.exe       网页串流模式
-├─ ImmersiveVR.exe        PCVR 模式（连同 ImmersiveVR_Data/ 等文件）
-├─ runtime/ort/…          ONNX Runtime、CUDA、cuDNN（和可选的 TensorRT）
+├─ immersive-vr.exe       串流服务端（配合 Android OpenXR APK 或 WebXR 浏览器）
+├─ ivr-pcvr.exe           原生 OpenXR PCVR 客户端（不经编码直出头显）
+├─ runtime/ort/…          ONNX Runtime、CUDA 13、cuDNN 9（和可选的 TensorRT 10）
 └─ models/
-   ├─ depth/…
+   ├─ depth/…             pico_1024x576_fp16.onnx 等
    └─ stereo/…
 ```
 
-两种使用模式，任选其一：
+Linux 下建议为 `ivr-kms-fd` 授予一次 DRM 采集权限（消除 Wayland 闪烁并启用 HDR10 元数据读取）：
 
-| 模式 | 启动 | 头显 | 适合 |
+```bash
+sudo setcap cap_sys_admin+ep ./ivr-kms-fd
+```
+
+三种使用模式，任选其一：
+
+| 模式 | PC 端启动 | 头显端 | 适合 |
 |---|---|---|---|
-| **网页串流** | `immersive-vr.exe` | 在 Quest 浏览器里打开网页，无需安装应用 | 一体机无线使用，见下文第 2–6 节 |
-| **PCVR** | `ImmersiveVR.exe` | 通过 PC 端 VR 运行时（SteamVR、Pimax Play、Virtual Desktop、Quest Link 等） | PCVR 头显，或已连接电脑的 Quest；画面不经过视频编码，见 [PCVR 客户端](#pcvr-客户端) |
+| **原生 APK 串流（推荐）** | `immersive-vr` | 安装并打开 `ImmersiveVR-v0.0.2-android-openxr.apk`，输入 PC IP 连接 | PICO / Quest 高分辨率（4K）、高刷与 HDR10 无线串流 |
+| **WebXR 网页串流** | `immersive-vr` | 在头显浏览器打开 `https://<PC IP>:13256` | 免安装快速体验 |
+| **原生 PCVR** | `ivr-pcvr` | 通过 PC 端 OpenXR 运行时（SteamVR、VDXR、Pimax、Meta Link、Monado、WiVRn 等） | PCVR 头显，画面不经过视频编码，见 [PCVR 客户端](#pcvr-客户端) |
 
 ### 2. 启动
 
@@ -107,12 +118,15 @@ serving on https://192.168.1.20:13256/
 | `--resolution` | `1440` | 初始传输分辨率（1080 / 1440 / 2160，不超过屏幕分辨率） |
 | `--codec` | `hevc` | 初始编码：`hevc` 或 `av1` |
 | `--bitrate` | 按分辨率 | 固定码率（Mbit/s）。默认 1080p 40、1440p 60、2160p 100 |
-| `--fps` | `60` | 输出帧率 |
+| `--fps` | `60` | 初始输出帧率（客户端面板可实时切换 30 / 60 / 120 / 144 / 240 Hz） |
 | `--preset` | `1` | NVENC 预设：1 速度最快、延迟最低，7 在相同码率下画质最好 |
-| `--monitor` | `0` | 采集哪个显示器：0 是主显示器，其他按 Windows 编号（从 1 开始） |
+| `--depth-model` | `pico` | 深度模型族：`pico`（默认）或 `dav2s` |
+| `--depth-size` | 按模型 | 深度输入尺寸（`WxH` 或宽度简写如 `1024` / `770`）。`pico` 默认 `1024x576`，`dav2s` 默认 `770x434` |
+| `--stereo-mode` | `pico` | 立体合成方式：`pico`（CUDA 3D 网格投影）或 `iw3`（mlbw_l2） |
+| `--monitor` | `0` | 采集哪个显示器：0 是主显示器，其他按编号（从 1 开始） |
 | `--listen` | `0.0.0.0:13256` | 监听地址 |
 | `--mute-pc` | `true` | 串流时默认是否让电脑静音（面板里也能切换） |
-| `--divergence` / `--convergence` | `0.5` / `0.5` | 初始立体强度与会聚 |
+| `--divergence` / `--convergence` | `2` / `0.5` | 初始立体强度与会聚 |
 | `--providers` | `trt,cuda,dml,cpu` | 深度和立体模型的推理后端，按顺序尝试 |
 | `--http` | 关 | 用 HTTP 代替 HTTPS（WebXR 这时只能通过 `http://localhost` 使用，比如配合 `adb reverse`） |
 
@@ -125,14 +139,12 @@ serving on https://192.168.1.20:13256/
 
 ## PCVR 客户端
 
-`ImmersiveVR.exe` 通过 PC 端的 VR 运行时（OpenXR）显示 3D 桌面。转换方式和网页版相同，但左右眼画面直接从显存交给 VR 场景，既不需要视频编码，也不需要浏览器。适合 Pimax、Index 等 PCVR 头显，或者通过 Virtual Desktop、Steam Link、Quest Link 连接电脑的 Quest。
+`ivr-pcvr`（Windows 为 `ivr-pcvr.exe`）是纯 Rust 实现的原生 OpenXR + Vulkan PCVR 客户端（支持 Windows 与 Linux，无 Unity 依赖）。转换流水线与服务端一致，但左右眼画面直接通过 CUDA-Vulkan 外部内存共享交给 OpenXR 合成层，既不需要视频编码，也不需要浏览器。适合 SteamVR、VDXR、Pimax、Meta Link、Monado、WiVRn、ALVR 等 OpenXR 运行时。
 
-1. 按[下载](#1-下载)说明准备好程序、模型和运行库（PCVR 客户端 `ImmersiveVR.exe` 就在程序包里）。
-2. 启动头显的 PC 端软件，让它成为系统的 OpenXR 运行时（SteamVR、Pimax Play、Virtual Desktop、Meta Quest Link 都可以在各自的设置里设为默认 OpenXR 运行时）。
-3. 双击 `ImmersiveVR.exe`。电脑上只会打开一个小窗口，切换到其他窗口后程序也会继续运行。虚拟屏幕会出现在你正前方，每次重新戴上头显时都会自动摆回面前。
-4. 面板的用法和网页版一样：按握持键打开或关闭，用扳机点击。可以调整画面分辨率（默认使用显示器的原生分辨率，4K 显示器即 2160p）、立体强度、会聚、屏幕距离 / 宽度 / 曲率 / 高度，以及**锐度**：虚拟屏幕在视野里比原始画面小时，锐度越高越清晰，但调得过高会出现闪烁。所有设置都会自动保存。
-
-和网页版相比，这里没有编码选项、透视和电脑静音：画面不经过编码，声音也由 VR 运行时（例如 Virtual Desktop）自行处理。不过如果通过 Virtual Desktop 等软件无线串流，整个 VR 画面仍会被它们编码，清晰度会受其码率影响。
+1. 按[下载](#1-下载)说明准备好程序、模型和运行库（`ivr-pcvr` 已包含在程序包里）。
+2. 启动头显的 PC 端 OpenXR 运行时并设为默认运行时。
+3. 运行 `ivr-pcvr`（支持 `--depth-model`、`--depth-size`、`--fps`、`--monitor` 等参数，详见 `ivr-pcvr --help`）。
+4. 在 VR 内按菜单/握持键开关面板，用扳机调整分辨率、立体强度、会聚、屏幕距离 / 宽度 / 曲率 / 高度等；所有设置自动持久化。更多细节见 [docs/openxr-clients.md](docs/openxr-clients.md)。
 
 ## 工作原理
 
@@ -204,39 +216,39 @@ WGC 采集（D3D11 → CUDA 显存，最高 4 倍输出帧率）
 
 ### 依赖
 
-- Windows 10/11 x64，NVIDIA 显卡和驱动
+- Windows 10/11 x64 或 Linux x86_64，NVIDIA 显卡和驱动（支持 CUDA 13）
 - [Rust](https://rustup.rs/)：`rust-toolchain.toml` 固定为 1.95.0，rustup 会自动安装
-- ONNX Runtime 1.30 GPU 版：
-  - `python scripts/fetch_onnxruntime.py` 会下载 CUDA 13 版到 `runtime/ort/`，需要系统里有 CUDA 13 和 cuDNN 9 运行库。
-  - 或者使用 [官方 Release](https://github.com/microsoft/onnxruntime/releases) 的 `onnxruntime-win-x64-gpu_cuda12-1.30.0.zip`（CUDA 12 版，搭配 TensorRT 10 可用 TensorRT）。
-- CUDA Toolkit 12.x：只有修改 `kernels.cu` 后重新生成 `kernels.ptx` 时才需要，仓库里已经带了编译好的 PTX。
+- ONNX Runtime 1.30.0 GPU（CUDA 13）版：`python scripts/fetch_onnxruntime.py` 会自动下载并校验 SHA-256 到 `runtime/ort/`，搭配 CUDA 13 + cuDNN 9（及可选 TensorRT 10）运行。
+- CUDA Toolkit：只有修改 `kernels.cu` 后重新生成 `kernels.ptx` 时才需要，仓库里已经带了编译好的 PTX。
 
 ### 编译
 
 ```bash
-cargo build --release -p immersive-vr
+cargo build --release -p immersive-vr -p ivr-pcvr
 ```
 
-产物在 `target/release/immersive-vr.exe`。在仓库根目录运行时，程序默认从 `models/` 读模型，从 `runtime/ort/` 读 ONNX Runtime。
+产物在 `target/release/`（`immersive-vr`、`ivr-pcvr`，Linux 还会编出 `ivr-kms-fd`）。在仓库根目录运行时，程序默认从 `models/` 读模型，从 `runtime/ort/` 读 ONNX Runtime。
 
-如果运行库不在默认位置，可以在 `runtime/runtime.txt`（不提交到仓库）里写上本机路径。这些目录会按顺序加到 DLL 搜索路径的最前面；命令行的 `--ort` / `--lib-dir` 优先级更高：
+如果运行库不在默认位置，可以在 `runtime/runtime.txt`（不提交到仓库）里写上本机路径。这些目录会按顺序加到动态库搜索路径的最前面；命令行的 `--ort` / `--lib-dir` 优先级更高：
 
 ```
 # ONNX Runtime 库
-ort=D:/libs/onnxruntime-win-x64-gpu_cuda12-1.30.0/lib/onnxruntime.dll
-# CUDA 12 / cuDNN 9 / TensorRT 10 的 DLL 目录
-lib=D:/libs/cuda12/bin
+ort=D:/libs/onnxruntime/onnxruntime.dll
+# CUDA 13 / cuDNN 9 / TensorRT 10 的 DLL 目录
+lib=D:/libs/cuda13/bin
 lib=D:/libs/TensorRT-10/lib
 ```
 
 ### 模型
 
-可以直接用模型 Release 包，也可以自己导出：
+可以直接下载 [`models-v0.0.2`](../../releases/tag/models-v0.0.2)，也可以自行导出：
 
 ```bash
-# 1. 深度：depth-anything/Depth-Anything-V2-Small-hf 放到 models/source/
+# 1. Pico FP16 深度模型（默认 1024x576 / 770x434）
+python scripts/export_pico_depth.py --out models/depth
+# 2. 传统 DAV2S 深度模型
 python scripts/export_depth.py --source models/source/Depth-Anything-V2-Small-hf --out models/depth --size 770x434 --image <照片>
-# 2. 立体：需要 nunif 的 Python 环境（git clone https://github.com/nagadomi/nunif，按其说明安装）
+# 3. 传统 iw3 立体模型
 <nunif>/.venv/Scripts/python.exe scripts/export_iw3_stereo.py --nunif <nunif> --size 770x434 --image <照片>
 ```
 

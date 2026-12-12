@@ -2,35 +2,32 @@
 
 [中文](README.md) | English
 
-ImmersiveVR is a **high-performance** real-time 2D-to-3D converter. It turns your Windows desktop into stereoscopic 3D in real time and streams it to a VR headset such as a Meta Quest. You watch it in the headset's browser, so there is nothing to install on the headset. Capture, depth estimation, stereo generation and encoding all run on the GPU: at 1440p and at 4K every frame is newly converted at 60 fps, about 8–10 ms from capture to encoded frame (measured on an RTX 4090, see [Performance](#performance)).
+ImmersiveVR is a **high-performance** real-time 2D-to-3D converter. It turns your Windows or Linux desktop into stereoscopic 3D in real time and streams it over LAN to VR headsets such as PICO or Meta Quest (via the native **Android OpenXR APK** or zero-install **WebXR browser**), or renders directly to PCVR headsets via the native **OpenXR PCVR client (`ivr-pcvr`)**. Capture, depth estimation, stereo rendering and encoding all run on the GPU, supporting 1440p / 4K high-refresh-rate and **HDR10** streaming, with ~8–10 ms capture-to-encode latency on an RTX 4090 (see [Performance](#performance)).
 
-The PC captures the screen and estimates depth for every pixel. It then renders both eyes with [iw3](https://github.com/nagadomi/nunif)'s mlbw_l2 network and encodes them with NVENC straight from GPU memory. The stream travels over your LAN to the headset. There the browser decodes it in hardware with WebCodecs and shows it as an adjustable, curved virtual screen through WebXR compositor layers.
+By default, the PC estimates temporally stable metric depth with the **Pico recurrent FP16 model (1024×576)** and synthesizes both eyes with a **CUDA 3D scanline mesh renderer** (`--stereo-mode pico`), with legacy Depth-Anything-V2-Small + [iw3](https://github.com/nagadomi/nunif) mlbw_l2 still available (`--depth-model dav2s --stereo-mode iw3`). NVENC encodes directly from GPU memory (H.265 / AV1, including 10-bit HDR10).
 
-There is also a native [PCVR client](#pcvr-client-and-android-openxr-apk) (`ivr-pcvr`, Rust + OpenXR + Vulkan, for Windows and Linux, with zero Unity dependency) and a standalone Android OpenXR APK client (`android/`).
+All clients are pure Rust with zero Unity dependency:
+- **Android OpenXR APK** (`ImmersiveVR-v0.0.2-android-openxr.apk`): native OpenXR + Vulkan + MediaCodec hardware decode + AAudio, recommended for high-resolution 4K and HDR10 streaming on PICO / Quest / Android XR.
+- **WebXR browser client**: open in the headset browser with nothing to install.
+- **Native [PCVR client](#pcvr-client)** (`ivr-pcvr`): Rust + OpenXR + Vulkan for Windows and Linux, zero video encoding, works with SteamVR, VDXR, Pimax, Meta Link, Monado, WiVRn, and ALVR.
 
 ## Features
 
-- **Real-time 2D to 3D.** Depth-Anything-V2-Small depth plus iw3 mlbw_l2 stereo, computed for every frame. Object outlines stay clean, with no ghosting.
-- **High performance, entirely on the GPU.** Capture (D3D11 to CUDA), scaling, the depth and stereo models (TensorRT), the eye rendering (a CUDA kernel) and encoding (NVENC) all stay in GPU memory. At 1440p every frame is new at 60 fps.
-- **Low latency.**
-  - Encoder settings follow [Sunshine](https://github.com/LizardByte/Sunshine). Every frame fits within a frame time of the link, and keyframes are sent only on demand, so there are no periodic bursts.
-  - The server drops frames to catch up when a client falls behind.
-  - Capture to display is about 12–15 ms on the local machine.
-- **Smooth motion.**
-  - However fast the monitor refreshes (4K 240 Hz, for example), the newest capture is sampled on a steady 60 Hz grid.
-  - The headset switches to 120 Hz when it offers that rate, so every frame is shown for the same time.
-- **Sound.** The PC's audio plays in the headset with almost no added delay. Optionally the PC's speakers are muted while streaming (on by default).
-- **Adjust everything in VR.** Stream resolution (1080p / 1440p / 2160p), codec (H.265 / AV1), 3D strength, convergence, and screen distance, size, curvature and height. In passthrough you can also set background opacity. Settings are saved automatically.
-- **Passthrough.** Watch the virtual screen in your real room, where the device supports it.
-- **Installable.** The page has a web app manifest, so you can add it to the headset's app library.
+- **Real-time 2D to 3D.** Defaults to the Pico recurrent FP16 depth model (`1024×576` default, configurable via `--depth-size`) and continuous CUDA 3D mesh stereo projection for clean silhouettes without ghosting, with optional `dav2s` + `iw3 mlbw_l2` mode.
+- **Cross-platform zero-copy GPU pipeline.** Supports **Windows** (WGC D3D11 → CUDA) and **Linux** (zero-copy DRM/KMS via `ivr-kms-fd` with Wayland PipeWire fallback, EGL/GL → CUDA). Scaling, inference (TensorRT / CUDA), stereo synthesis (CUDA kernels), and encoding (NVENC) all stay in VRAM.
+- **HDR10 capture, encoding & display.** Automatically enables 10-bit HDR10 streaming when the PC display is in HDR mode, with calibratable ITU-R BT.2446 Method A PQ luminance mapping (min/max nits sliders 0–1000) and a one-click fixed BT.2390 HDR→SDR tone-mapping mode.
+- **Low latency & steady frame pacing.** Encoder tuning follows [Sunshine](https://github.com/LizardByte/Sunshine) with on-demand keyframes; VR panel includes a refresh-rate switcher (matches headset refresh rate by default, supports 30 / 60 / 120 / 144 / 240 Hz).
+- **Synchronized audio.** Low-latency PC audio streaming on both Windows (WASAPI) and Linux (PipeWire/PulseAudio), with optional automatic PC speaker mute while streaming (on by default).
+- **In-VR controls with persistence.** Adjust resolution (1080p / 1440p / 2160p), refresh rate, codec (H.265 / AV1), HDR toggle & brightness range, 3D strength, convergence, screen distance / size / curvature / height, passthrough opacity, and a 9-key numeric pad; all settings persist automatically.
+- **Passthrough.** Watch the virtual 3D screen in your real room where supported.
 
 ## Requirements
 
 | | |
 |---|---|
-| OS | Windows 10 2004 or later / Windows 11 (64-bit) |
-| GPU | NVIDIA RTX 20 series or newer (AV1 encoding needs RTX 40 series), driver 550 or newer |
-| Headset | Meta Quest 3 / 3S (Meta Quest Browser). Other headset browsers with WebXR and WebCodecs (hardware H.265 or AV1 decoding) should work too |
+| OS | Windows 10 2004+ / Windows 11 (x64), or Linux (x86_64, Wayland / X11; `ivr-kms-fd` recommended for flicker-free DRM/KMS capture) |
+| GPU | NVIDIA RTX 20 series or newer (AV1 encoding needs RTX 40 series), driver supporting CUDA 13 |
+| Headset | PICO 4 / 4 Ultra, Meta Quest 3 / 3S, or other Android OpenXR headsets (native APK recommended; WebXR browser also supported), or any OpenXR PCVR headset |
 | Network | PC and headset on the same LAN. A wired PC and a Wi-Fi 6/6E headset are recommended |
 
 ## Usage
@@ -41,33 +38,42 @@ The programs, the models and the runtime libraries are published as three Releas
 
 | Release | File | Contents | Needed |
 |---|---|---|---|
-| [Programs v0.0.1](../../releases/tag/v0.0.1) | `ImmersiveVR-v0.0.1-windows-x64.zip` | `immersive-vr.exe` (web streaming) and `ImmersiveVR.exe` (PCVR client) | Yes |
-| [Models models-v0.0.1](../../releases/tag/models-v0.0.1) | `ImmersiveVR-models-v0.0.1.zip` | `models/depth/` (Depth-Anything-V2-Small, 770×434), `models/stereo/` (iw3 mlbw_l2, three strength levels) | Yes |
-| [Runtime runtime-v0.0.1](../../releases/tag/runtime-v0.0.1) | `ImmersiveVR-runtime-v0.0.1-windows-x64.zip` | `runtime/ort/`: ONNX Runtime 1.30 (CUDA 12 build), CUDA 12, cuDNN 9 | Yes |
-| | `ImmersiveVR-runtime-tensorrt-v0.0.1-windows-x64.zip` | `runtime/ort/`: TensorRT 10 (RTX 20 / 30 / 40 / 50 series) | Recommended |
+| [Programs v0.0.2](../../releases/tag/v0.0.2) | `ImmersiveVR-v0.0.2-windows-x64.zip` | Windows: `immersive-vr.exe` (streaming server) and `ivr-pcvr.exe` (native PCVR client) + VC++ runtime | Windows |
+| | `ImmersiveVR-v0.0.2-linux-x64.tar.gz` | Linux: `immersive-vr`, `ivr-kms-fd` (DRM/KMS helper), `ivr-pcvr` | Linux |
+| | `ImmersiveVR-v0.0.2-android-openxr.apk` | Standalone Android OpenXR APK (PICO / Quest / Android XR; recommended for 4K & HDR10) | Standalone headsets |
+| [Models models-v0.0.2](../../releases/tag/models-v0.0.2) | `ImmersiveVR-models-v0.0.2.zip` | `models/depth/` (Pico `1024×576` & `770×434` FP16, Depth-Anything-V2-Small), `models/stereo/` (iw3 mlbw_l2) | Required |
+| [Runtime runtime-v0.0.2](../../releases/tag/runtime-v0.0.2) | `ImmersiveVR-runtime-v0.0.2-windows-x64.zip` | Windows `runtime/ort/`: ONNX Runtime 1.30.0 (CUDA 13), CUDA 13, cuDNN 9 | Windows required |
+| | `ImmersiveVR-runtime-tensorrt-v0.0.2-windows-x64.zip` | Windows `runtime/ort/`: TensorRT 10.16 (CUDA 13, RTX 20 / 30 / 40 / 50 series) | Windows recommended |
 
-The TensorRT package is optional. Without it the models run on CUDA and still reach 60 fps; with it they run about 2× faster and leave the GPU more headroom. On first start TensorRT builds engines for your GPU, which takes a few minutes; later starts load them from a cache under `models/`.
+The TensorRT package is optional. Without it the models run on CUDA; with it they run about 2× faster and leave more GPU headroom. On first start TensorRT builds engines for your GPU (a few minutes), then caches them under `models/`. On Linux, run `python3 scripts/fetch_onnxruntime.py` or use system CUDA 13 / cuDNN 9 / TensorRT 10 libraries with `ORT_DYLIB_PATH`.
 
 The models and the runtime rarely change, so upgrades usually only need the programs package.
 
-The folder afterwards:
+The folder afterwards (Windows example):
 
 ```
 ImmersiveVR/
-├─ immersive-vr.exe       web streaming mode
-├─ ImmersiveVR.exe        PCVR mode (with ImmersiveVR_Data/ and the other player files)
-├─ runtime/ort/…          ONNX Runtime, CUDA, cuDNN (and the optional TensorRT)
+├─ immersive-vr.exe       streaming server (for Android OpenXR APK & WebXR browser)
+├─ ivr-pcvr.exe           native OpenXR PCVR client (no video encoding)
+├─ runtime/ort/…          ONNX Runtime, CUDA 13, cuDNN 9 (and optional TensorRT 10)
 └─ models/
-   ├─ depth/…
+   ├─ depth/…             pico_1024x576_fp16.onnx, etc.
    └─ stereo/…
 ```
 
-Pick one of the two modes:
+On Linux, grant DRM capture capability to `ivr-kms-fd` once to eliminate Wayland capture flicker and enable HDR10 metadata capture:
 
-| Mode | Start | Headset | Best for |
+```bash
+sudo setcap cap_sys_admin+ep ./ivr-kms-fd
+```
+
+Pick one of the three modes:
+
+| Mode | PC start | Headset | Best for |
 |---|---|---|---|
-| **Web streaming** | `immersive-vr.exe` | Open the page in the Quest browser, nothing to install | Standalone headsets over Wi-Fi; sections 2–6 below |
-| **PCVR** | `ImmersiveVR.exe` | Through a PC VR runtime (SteamVR, Pimax Play, Virtual Desktop, Quest Link, …) | PCVR headsets or a Quest connected to the PC; no video encoding; see [PCVR client](#pcvr-client) |
+| **Native APK streaming (recommended)** | `immersive-vr` | Install & open `ImmersiveVR-v0.0.2-android-openxr.apk`, enter PC IP | High-resolution 4K, high refresh rate & HDR10 on PICO / Quest |
+| **WebXR streaming** | `immersive-vr` | Open `https://<PC IP>:13256` in the headset browser | Zero-install quick start |
+| **Native PCVR** | `ivr-pcvr` | Through a PC OpenXR runtime (SteamVR, VDXR, Pimax, Meta Link, Monado, WiVRn, …) | PCVR headsets, no video encoding; see [PCVR client](#pcvr-client) |
 
 ### 2. Start
 
@@ -112,12 +118,15 @@ The most useful options are below; run `immersive-vr.exe --help` for the full li
 | `--resolution` | `1440` | Initial stream resolution (1080 / 1440 / 2160, never above the screen's) |
 | `--codec` | `hevc` | Initial codec: `hevc` or `av1` |
 | `--bitrate` | by resolution | Fixed bitrate in Mbit/s (default 40 / 60 / 100 for 1080p / 1440p / 2160p) |
-| `--fps` | `60` | Output frame rate |
+| `--fps` | `60` | Initial output frame rate (switchable in VR panel: 30 / 60 / 120 / 144 / 240 Hz) |
 | `--preset` | `1` | NVENC preset: 1 fastest and lowest latency, 7 best quality per bit |
-| `--monitor` | `0` | Monitor to capture: 0 = primary, otherwise its Windows number (1-based) |
+| `--depth-model` | `pico` | Depth model family: `pico` (default) or `dav2s` |
+| `--depth-size` | by model | Depth input size (`WxH` or width shorthand like `1024` / `770`). Default: `1024x576` for `pico`, `770x434` for `dav2s` |
+| `--stereo-mode` | `pico` | Stereo synthesis method: `pico` (CUDA 3D mesh) or `iw3` (mlbw_l2) |
+| `--monitor` | `0` | Monitor to capture: 0 = primary, otherwise 1-based index |
 | `--listen` | `0.0.0.0:13256` | Address to serve on |
 | `--mute-pc` | `true` | Whether streaming mutes the PC by default (also switchable in the panel) |
-| `--divergence` / `--convergence` | `0.5` / `0.5` | Initial 3D strength and convergence |
+| `--divergence` / `--convergence` | `2` / `0.5` | Initial 3D strength and convergence |
 | `--providers` | `trt,cuda,dml,cpu` | Inference backends for the depth and stereo models, tried in order |
 | `--http` | off | Plain HTTP instead of HTTPS. WebXR then only works as `http://localhost`, for example via `adb reverse` |
 
@@ -130,14 +139,12 @@ The most useful options are below; run `immersive-vr.exe --help` for the full li
 
 ## PCVR client
 
-`ImmersiveVR.exe` shows the 3D desktop through a PC VR runtime (OpenXR). The conversion is the same as the web version's, but both eye images go straight from GPU memory into the VR scene: no video encoding and no browser. It suits PCVR headsets such as Pimax or Index, and Quests connected through Virtual Desktop, Steam Link or Quest Link.
+`ivr-pcvr` (`ivr-pcvr.exe` on Windows) is a pure Rust OpenXR + Vulkan PCVR client for both Windows and Linux, with zero Unity dependency. It runs the same GPU 2D-to-3D pipeline in-process and hands both eye textures directly to OpenXR via CUDA-Vulkan external memory—no video encoding and no browser. Works with SteamVR, VDXR, Pimax, Meta Link, Monado, WiVRn, and ALVR.
 
-1. Get the programs, models and runtime as described in [Download](#1-download) (the PCVR client `ImmersiveVR.exe` is in the programs package).
-2. Start your headset's PC software and make it the system's OpenXR runtime (SteamVR, Pimax Play, Virtual Desktop and Meta Quest Link each have a setting for it).
-3. Double-click `ImmersiveVR.exe`. It opens a small window on the PC and keeps running without focus. The screen appears in front of you, and again whenever you put the headset back on.
-4. The panel works like the web one: grip toggles it, the trigger clicks. It sets the picture resolution (native by default: 2160p on a 4K monitor), 3D strength, convergence, screen distance / width / curvature / height, and **sharpness** (when the screen is shown smaller than the picture, sharper is clearer; too sharp shimmers). Settings are saved.
-
-Compared with the web version there is no codec choice, passthrough or PC mute: nothing is encoded, and sound is left to the VR runtime (Virtual Desktop, for example). Wireless streamers such as Virtual Desktop still encode the whole VR view, so their bitrate limits the sharpness.
+1. Download the programs, models and runtime as described in [Download](#1-download) (`ivr-pcvr` is included in the programs archive).
+2. Start your PC OpenXR runtime and set it as active.
+3. Run `ivr-pcvr` (supports `--depth-model`, `--depth-size`, `--fps`, `--monitor`, etc.; see `ivr-pcvr --help`).
+4. Toggle the VR panel with the menu/grip button and adjust resolution, 3D strength, convergence, and screen geometry; settings persist automatically. See [docs/openxr-clients.md](docs/openxr-clients.md) for details.
 
 ## How it works
 
@@ -208,39 +215,39 @@ Frames averaged 167 KB with a maximum of 183 KB, and the run contained a single 
 
 ### Prerequisites
 
-- Windows 10/11 x64, an NVIDIA GPU and driver.
+- Windows 10/11 x64 or Linux x86_64, with an NVIDIA GPU and driver supporting CUDA 13.
 - [Rust](https://rustup.rs/). `rust-toolchain.toml` pins 1.95.0, which rustup installs automatically.
-- ONNX Runtime 1.30, GPU build. Either:
-  - `python scripts/fetch_onnxruntime.py`, which puts the CUDA 13 build in `runtime/ort/` and needs the CUDA 13 and cuDNN 9 runtimes; or
-  - `onnxruntime-win-x64-gpu_cuda12-1.30.0.zip` from the [official releases](https://github.com/microsoft/onnxruntime/releases), the CUDA 12 build, which works with TensorRT 10.
-- CUDA Toolkit 12.x, only to regenerate `kernels.ptx` after editing `kernels.cu`. The compiled PTX is in the repository.
+- ONNX Runtime 1.30.0 GPU (CUDA 13): `python scripts/fetch_onnxruntime.py` downloads and SHA-256 verifies it into `runtime/ort/`, used with CUDA 13 + cuDNN 9 (and optional TensorRT 10).
+- CUDA Toolkit: only needed to regenerate `kernels.ptx` after editing `kernels.cu`. The compiled PTX is in the repository.
 
 ### Build
 
 ```bash
-cargo build --release -p immersive-vr
+cargo build --release -p immersive-vr -p ivr-pcvr
 ```
 
-The binary is `target/release/immersive-vr.exe`. Run from the repository root, it reads models from `models/` and ONNX Runtime from `runtime/ort/` by default.
+Binaries land in `target/release/` (`immersive-vr`, `ivr-pcvr`, plus `ivr-kms-fd` on Linux). Run from the repository root, they read models from `models/` and ONNX Runtime from `runtime/ort/` by default.
 
-For libraries elsewhere, list them in `runtime/runtime.txt` (not tracked). Entries are added to the front of the DLL search path in order. `--ort` and `--lib-dir` on the command line take precedence.
+For libraries elsewhere, list them in `runtime/runtime.txt` (not tracked). Entries are added to the front of the library search path in order. `--ort` and `--lib-dir` on the command line take precedence.
 
 ```
 # ONNX Runtime library
-ort=D:/libs/onnxruntime-win-x64-gpu_cuda12-1.30.0/lib/onnxruntime.dll
-# CUDA 12 / cuDNN 9 / TensorRT 10 DLL directories
-lib=D:/libs/cuda12/bin
+ort=D:/libs/onnxruntime/onnxruntime.dll
+# CUDA 13 / cuDNN 9 / TensorRT 10 DLL directories
+lib=D:/libs/cuda13/bin
 lib=D:/libs/TensorRT-10/lib
 ```
 
 ### Models
 
-Use the model release package, or export them yourself:
+Download [`models-v0.0.2`](../../releases/tag/models-v0.0.2), or export them yourself:
 
 ```bash
-# 1. Depth: put depth-anything/Depth-Anything-V2-Small-hf in models/source/
+# 1. Pico FP16 depth (1024x576 & 770x434)
+python scripts/export_pico_depth.py --out models/depth
+# 2. Legacy DAV2S depth
 python scripts/export_depth.py --source models/source/Depth-Anything-V2-Small-hf --out models/depth --size 770x434 --image <photo>
-# 2. Stereo: needs nunif's Python environment (git clone https://github.com/nagadomi/nunif and follow its setup)
+# 3. Legacy iw3 stereo
 <nunif>/.venv/Scripts/python.exe scripts/export_iw3_stereo.py --nunif <nunif> --size 770x434 --image <photo>
 ```
 
