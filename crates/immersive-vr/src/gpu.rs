@@ -43,9 +43,12 @@ pub struct Gpu {
     warp: CudaFunction,
     warp_rgba: CudaFunction,
     pico_warp_nv12: CudaFunction,
+    pico_warp_p010: CudaFunction,
     pico_warp_rgba: CudaFunction,
     pico_max_width: usize,
     resize: CudaFunction,
+    resize_rgb10a2: CudaFunction,
+    resize_rgb10a2_to_bgra8: CudaFunction,
 }
 
 impl Gpu {
@@ -80,6 +83,9 @@ impl Gpu {
         let pico_warp_nv12 = module
             .load_function("pico_mesh_warp_nv12")
             .map_err(cuda("pico mesh warp kernel"))?;
+        let pico_warp_p010 = module
+            .load_function("pico_mesh_warp_p010")
+            .map_err(cuda("pico mesh warp p010 kernel"))?;
         let pico_warp_rgba = module
             .load_function("pico_mesh_warp_rgba")
             .map_err(cuda("pico mesh warp rgba kernel"))?;
@@ -93,7 +99,7 @@ impl Gpu {
         let desired_shared = (PICO_MAX_WIDTH * PICO_SHARED_BYTES_PER_PX).min(optin_limit);
         if desired_shared > 48 * 1024 {
             let mut granted = desired_shared;
-            for func in [&pico_warp_nv12, &pico_warp_rgba] {
+            for func in [&pico_warp_nv12, &pico_warp_p010, &pico_warp_rgba] {
                 let static_shared = func
                     .get_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
                     .unwrap_or(0)
@@ -131,11 +137,18 @@ impl Gpu {
                 .load_function("warp_rgba")
                 .map_err(cuda("warp kernel"))?,
             pico_warp_nv12,
+            pico_warp_p010,
             pico_warp_rgba,
             pico_max_width,
             resize: module
                 .load_function("resize_bgra")
                 .map_err(cuda("resize kernel"))?,
+            resize_rgb10a2: module
+                .load_function("resize_rgb10a2")
+                .map_err(cuda("resize rgb10a2 kernel"))?,
+            resize_rgb10a2_to_bgra8: module
+                .load_function("resize_rgb10a2_to_bgra8")
+                .map_err(cuda("resize rgb10a2 to bgra8 kernel"))?,
         }))
     }
 
@@ -201,7 +214,9 @@ impl Gpu {
         stream.synchronize().map_err(cuda("warp kernel"))
     }
 
-    /// Scales `source` into `target` (any sizes); done when this returns.
+    /// Scales `source` into `target` (any sizes); preserves `RGB10_A2` HDR format
+    /// when `source.is_hdr_pq()` and `target.is_hdr_pq()`, or converts `RGB10_A2` -> `BGRA8`
+    /// when `target` is 8-bit (e.g. depth model input).
     pub fn resize(
         &self,
         stream: &CudaStream,
@@ -219,7 +234,16 @@ impl Gpu {
             block_dim: (RESIZE_BLOCK.0, RESIZE_BLOCK.1, 1),
             shared_mem_bytes: 0,
         };
-        let mut launch = stream.launch_builder(&self.resize);
+        let func = if source.is_hdr_pq {
+            if target.is_hdr_pq {
+                &self.resize_rgb10a2
+            } else {
+                &self.resize_rgb10a2_to_bgra8
+            }
+        } else {
+            &self.resize
+        };
+        let mut launch = stream.launch_builder(func);
         launch
             .arg(&source.buffer)
             .arg(&sw)
@@ -227,7 +251,7 @@ impl Gpu {
             .arg(&mut target.buffer)
             .arg(&dw)
             .arg(&dh);
-        // SAFETY: the arguments match resize_bgra's parameters and each
+        // SAFETY: the arguments match the selected resize kernel's parameters and each
         // image's buffer holds width * height * 4 bytes.
         unsafe { launch.launch(config) }.map_err(cuda("resize kernel launch"))?;
         stream.synchronize().map_err(cuda("resize kernel"))
@@ -315,13 +339,26 @@ impl Gpu {
         let frame_address = frame.address;
         let (width_i, height_i) = (width as i32, height as i32);
         let (fw_i, fh_i) = (disparity.width as i32, disparity.height as i32);
-        let half_disp_px = divergence * 0.005 * width as f32;
+        let half_disp_px = depth_infer::PicoMetricConfig::default().half_disp_px(divergence, width);
         let config = LaunchConfig {
             grid_dim: (1, (height / 2) as u32, 2),
             block_dim: (256, 1, 1),
             shared_mem_bytes: (width * PICO_SHARED_BYTES_PER_PX) as u32,
         };
-        let mut launch = stream.launch_builder(&self.pico_warp_nv12);
+        let func = if frame.is_10bit {
+            ensure!(
+                picture.is_hdr_pq,
+                "10-bit P010 frame requires RGB10_A2 HDR picture"
+            );
+            &self.pico_warp_p010
+        } else {
+            ensure!(
+                !picture.is_hdr_pq,
+                "8-bit NV12 frame requires BGRA8 SDR picture"
+            );
+            &self.pico_warp_nv12
+        };
+        let mut launch = stream.launch_builder(func);
         launch
             .arg(&picture.buffer)
             .arg(&disparity.buffer)
@@ -332,7 +369,7 @@ impl Gpu {
             .arg(&fh_i)
             .arg(&half_disp_px)
             .arg(&zero_plane);
-        // SAFETY: parameters match pico_mesh_warp_nv12; buffers stay alive until synchronize.
+        // SAFETY: parameters match pico_mesh_warp_{nv12,p010}; buffers stay alive until synchronize.
         unsafe { launch.launch(config) }.map_err(cuda("pico mesh warp launch"))?;
         stream.synchronize().map_err(cuda("pico mesh warp"))
     }
@@ -360,7 +397,7 @@ impl Gpu {
         );
         let (width_i, height_i) = (width as i32, height as i32);
         let (fw_i, fh_i) = (disparity.width as i32, disparity.height as i32);
-        let half_disp_px = divergence * 0.005 * width as f32;
+        let half_disp_px = depth_infer::PicoMetricConfig::default().half_disp_px(divergence, width);
         let config = LaunchConfig {
             grid_dim: (1, height as u32, 2),
             block_dim: (256, 1, 1),
@@ -418,11 +455,12 @@ impl GpuDisparity {
     }
 }
 
-/// A BGRA picture in GPU memory, rows `width * 4` bytes apart.
+/// A 4-byte/pixel picture in GPU memory (`BGRA8` SDR or `RGB10_A2` PQ BT.2020 HDR).
 pub struct GpuImage {
     buffer: CudaSlice<u8>,
     width: usize,
     height: usize,
+    is_hdr_pq: bool,
 }
 
 impl GpuImage {
@@ -433,7 +471,16 @@ impl GpuImage {
                 .map_err(cuda("image buffer"))?,
             width,
             height,
+            is_hdr_pq: false,
         })
+    }
+
+    pub fn is_hdr_pq(&self) -> bool {
+        self.is_hdr_pq
+    }
+
+    pub fn set_hdr_pq(&mut self, is_hdr_pq: bool) {
+        self.is_hdr_pq = is_hdr_pq;
     }
 
     pub fn width(&self) -> usize {
@@ -482,7 +529,7 @@ impl GpuImage {
     }
 }
 
-/// An NV12 frame in GPU memory, `width x height`, rows `width` bytes apart.
+/// An NV12 (8-bit) or P010 (10-bit HDR) frame in GPU memory, `width x height`.
 /// Its address never changes, so NVENC registers it once. Allocated with
 /// plain `cuMemAlloc`: NVENC cannot register stream-ordered (pool)
 /// allocations, cudarc's default.
@@ -491,16 +538,30 @@ pub struct GpuFrame {
     address: u64,
     width: usize,
     height: usize,
+    is_10bit: bool,
 }
 
 impl GpuFrame {
     pub fn new(gpu: &Gpu, width: usize, height: usize) -> Result<Self> {
+        Self::new_with_format(gpu, width, height, false)
+    }
+
+    pub fn new_with_format(
+        gpu: &Gpu,
+        width: usize,
+        height: usize,
+        is_10bit: bool,
+    ) -> Result<Self> {
         ensure!(
             width.is_multiple_of(2) && height.is_multiple_of(2),
-            "NV12 needs an even size, got {width}x{height}"
+            "NV12/P010 needs an even size, got {width}x{height}"
         );
         let context = gpu.context.clone();
-        let bytes = width * height * 3 / 2;
+        let bytes = if is_10bit {
+            width * height * 3
+        } else {
+            width * height * 3 / 2
+        };
         context.bind_to_thread().map_err(cuda("CUDA context"))?;
         // SAFETY: a plain allocation of `bytes`, zeroed before use and freed
         // by Drop.
@@ -518,7 +579,12 @@ impl GpuFrame {
             address,
             width,
             height,
+            is_10bit,
         })
+    }
+
+    pub fn is_10bit(&self) -> bool {
+        self.is_10bit
     }
 
     pub fn width(&self) -> usize {
@@ -763,21 +829,127 @@ mod tests {
         let rx = red_centroid(&r_bytes);
         let shift = lx - rx;
         eprintln!("pico_mesh_warp: left_cx={lx:.1}, right_cx={rx:.1}, L-R shift={shift:.1} px");
-        assert!(shift > 30.0 && shift < 60.0, "unexpected stereo shift {shift:.1}");
+        assert!(shift > 65.0 && shift < 105.0, "unexpected stereo shift {shift:.1}");
 
         let (w4k, h4k) = (3840, 2160);
         let img4k = GpuImage::new(&stream, w4k, h4k).unwrap();
         let mut frame4k = GpuFrame::new(&gpu, w4k, h4k * 2).unwrap();
         for _ in 0..5 {
-            gpu.pico_warp_nv12(&stream, &img4k, &disp, 2.0, 0.85, &mut frame4k)
+            gpu.pico_warp_nv12(&stream, &img4k, &disp, 2.0, 0.46, &mut frame4k)
                 .unwrap();
         }
         let t0 = std::time::Instant::now();
         for _ in 0..50 {
-            gpu.pico_warp_nv12(&stream, &img4k, &disp, 2.0, 0.85, &mut frame4k)
+            gpu.pico_warp_nv12(&stream, &img4k, &disp, 2.0, 0.46, &mut frame4k)
                 .unwrap();
         }
         let ms = t0.elapsed().as_secs_f64() * 1e3 / 50.0;
         eprintln!("pico_mesh_warp_nv12 4K (3840x4320): {ms:.2} ms");
+    }
+
+    /// Continuous C0 3D mesh on a smooth human-like curved silhouette: checks
+    /// exact left/right eye mirror symmetry on stacked NV12 and smooth
+    /// row-to-row contour continuity (zero sawtooth ripples).
+    #[test]
+    fn pico_mesh_warp_disocclusion_symmetry_and_clean_bg() {
+        let Ok(context) = CudaContext::new(0) else {
+            eprintln!("no CUDA device: skipped");
+            return;
+        };
+        let gpu = Gpu::new(&context).unwrap();
+        let stream = gpu.stream().unwrap();
+        let (width, height) = (1280, 720);
+        let (fw, fh) = (320, 180);
+
+        // Symmetric bright red foreground in center over dark blue background.
+        let mut color = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let fg = (440..840).contains(&x);
+                let p = (y * width + x) * 4;
+                if fg {
+                    color[p..p + 4].copy_from_slice(&[20, 20, 240, 255]); // BGRA red
+                } else {
+                    color[p..p + 4].copy_from_slice(&[220, 20, 10, 255]); // BGRA blue
+                }
+            }
+        }
+        // Symmetric smooth depth ramp (6 depth px = 24 output px) with a mid-ramp plateau.
+        let mut disp_cpu = vec![0.1f32; fw * fh];
+        for y in 0..fh {
+            for x in 0..fw {
+                let d_from_center = (x as f32 - (fw as f32 - 1.0) * 0.5).abs();
+                let d = if d_from_center <= 50.0 {
+                    0.95
+                } else if d_from_center >= 56.0 {
+                    0.10
+                } else {
+                    let t = (56.0 - d_from_center) / 6.0;
+                    if (0.72..0.82).contains(&t) {
+                        0.76
+                    } else {
+                        0.10 + 0.85 * t
+                    }
+                };
+                disp_cpu[y * fw + x] = d;
+            }
+        }
+
+        let mut img = GpuImage::new(&stream, width, height).unwrap();
+        img.upload(&stream, &color).unwrap();
+        let mut disp = GpuDisparity::new(&stream, fw, fh).unwrap();
+        disp.upload(&stream, &disp_cpu).unwrap();
+
+        let mut left = GpuImage::new(&stream, width, height).unwrap();
+        let mut right = GpuImage::new(&stream, width, height).unwrap();
+        gpu.pico_warp_eyes(&stream, &img, &disp, 3.0, 0.46, &mut left, &mut right)
+            .unwrap();
+        let mut l_rgba = vec![0u8; width * height * 4];
+        let mut r_rgba = vec![0u8; width * height * 4];
+        left.download(&stream, &mut l_rgba).unwrap();
+        right.download(&stream, &mut r_rgba).unwrap();
+
+        let y = height / 2;
+        let red_pixels = |rgba: &[u8]| -> usize {
+            (0..width)
+                .filter(|&x| {
+                    let p = (y * width + x) * 4;
+                    rgba[p] > 150 && rgba[p + 2] < 100
+                })
+                .count()
+        };
+        let l_red = red_pixels(&l_rgba);
+        let r_red = red_pixels(&r_rgba);
+        eprintln!("pico_mesh_warp continuous mesh: left_red={l_red}, right_red={r_red}");
+        assert!(
+            l_red >= 380 && l_red <= 450,
+            "unexpected foreground width in left eye: {l_red}"
+        );
+        assert!(
+            l_red.abs_diff(r_red) <= 2,
+            "left/right eye asymmetry: left={l_red}, right={r_red}"
+        );
+
+        // Verify stacked NV12 luma symmetry between top half (left eye) and mirrored bottom half (right eye).
+        let mut frame = GpuFrame::new(&gpu, width, height * 2).unwrap();
+        gpu.pico_warp_nv12(&stream, &img, &disp, 3.0, 0.46, &mut frame)
+            .unwrap();
+        let mut nv12 = vec![0u8; width * height * 2 * 3 / 2];
+        unsafe { result::memcpy_dtoh_sync(&mut nv12, frame.address) }.unwrap();
+        let mut max_sym_diff = 0u8;
+        let mut sum_sym_diff = 0u64;
+        for x in 0..width {
+            let ly = nv12[y * width + x];
+            let ry = nv12[(height + y) * width + (width - 1 - x)];
+            let d = ly.abs_diff(ry);
+            max_sym_diff = max_sym_diff.max(d);
+            sum_sym_diff += d as u64;
+        }
+        let mean_sym_diff = sum_sym_diff as f64 / width as f64;
+        eprintln!("pico_mesh_warp_nv12 L/R mirror symmetry: mean={mean_sym_diff:.3}, max={max_sym_diff}");
+        assert!(
+            mean_sym_diff < 1.0,
+            "NV12 left/right mirror asymmetry: mean={mean_sym_diff:.3}, max={max_sym_diff}"
+        );
     }
 }

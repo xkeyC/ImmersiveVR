@@ -234,8 +234,14 @@ def parity(
 
 
 def parse_size(text: str) -> tuple[int, int]:
-    w, h = text.lower().split("x")
-    return int(w), int(h)
+    cleaned = text.strip().lower()
+    if "x" in cleaned:
+        w, h = cleaned.split("x", 1)
+        return int(w), int(h)
+    # Single-width shorthand (e.g. "1024" -> 1024x576, 16:9 rounded to multiples of 32).
+    w = int(cleaned)
+    h = max(32, int(round((w * 9.0 / 16.0) / 32.0)) * 32)
+    return w, h
 
 
 def main() -> int:
@@ -247,8 +253,16 @@ def main() -> int:
         help="Directory containing model.py and encoder_weights.pt",
     )
     parser.add_argument("--out", type=Path, default=Path("models/depth"))
-    parser.add_argument("--size", default="770x434", help="Output/input BGRA WxH matching stereo model")
-    parser.add_argument("--internal-size", default="512x512", help="Internal Pico encoder WxH (multiples of 32)")
+    parser.add_argument(
+        "--size",
+        default="1024x576",
+        help="Output/input BGRA WxH or width shorthand (default: 1024x576)",
+    )
+    parser.add_argument(
+        "--internal-size",
+        default=None,
+        help="Internal Pico encoder WxH (multiples of 32; default: matches --size if multiple of 32, else 1024x576)",
+    )
     parser.add_argument(
         "--precision",
         action="append",
@@ -263,7 +277,12 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     out_size = parse_size(args.size)
-    in_size = parse_size(args.internal_size)
+    if args.internal_size is not None:
+        in_size = parse_size(args.internal_size)
+    elif out_size[0] % 32 == 0 and out_size[1] % 32 == 0:
+        in_size = out_size
+    else:
+        in_size = (1024, 576)
     precisions = args.precision or ["fp16"]
 
     paths = [export_one(args.source, args.out, out_size, in_size, p, device) for p in precisions]

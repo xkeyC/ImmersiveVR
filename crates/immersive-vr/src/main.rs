@@ -64,10 +64,10 @@ struct Args {
     /// Depth model family prefix (`pico` for Pico mono2stereo FP16, or `dav2s`).
     #[arg(long, default_value = "pico")]
     depth_model: String,
-    /// Depth model input size, WxH. Larger keeps object outlines tighter
-    /// (less stretching beside them) at more GPU time; 518x294 is the light option.
-    #[arg(long, default_value = "770x434")]
-    depth_size: String,
+    /// Depth model input size (`WxH` or width shorthand like `1024`).
+    /// Default: `1024x576` for `pico`, `770x434` for `dav2s`.
+    #[arg(long)]
+    depth_size: Option<String>,
     /// Stereo eye synthesis method (`pico`: metric depth + 3D mesh Z-buffer
     /// projection in CUDA; `iw3`: legacy mlbw_l2 neural backward warp).
     #[arg(long, value_enum, default_value_t = StereoModeArg::Pico)]
@@ -201,7 +201,7 @@ fn main() -> Result<()> {
         depth_model: args.depth_model.clone(),
         stereo_mode: args.stereo_mode.into(),
         stereo_models: args.stereo_models.clone(),
-        depth_size: engines::parse_size(&args.depth_size)?,
+        depth_size: engines::resolve_depth_size(args.depth_size.as_deref(), &args.depth_model)?,
         providers: Provider::parse_list(&args.providers)?,
         divergence: args.divergence,
         convergence: args.convergence,
@@ -214,6 +214,10 @@ fn main() -> Result<()> {
         resolution: args.resolution,
         codec: args.codec.into(),
         mute_pc: args.mute_pc,
+        fps: args.fps,
+        hdr: true,
+        hdr_max_nits: 400.0,
+        hdr_min_nits: 0.0,
     }));
     let latest = Arc::new(capture::LatestFrame::default());
     let capture = if args.synthetic {
@@ -222,8 +226,8 @@ fn main() -> Result<()> {
         capture::start(args.monitor, args.fps, latest.clone(), gpu.clone())?
     };
     // A client more than a few frames behind drops to a keyframe (server.rs);
-    // the buffer only has to cover that.
-    let (chunks, _) = tokio::sync::broadcast::channel(16);
+    // 32 slots (~530 ms at 60 fps) prevents spurious Lagged drops during transient Wi-Fi bursts.
+    let (chunks, _) = tokio::sync::broadcast::channel(32);
     let (stream, stream_rx) = tokio::sync::watch::channel(None);
     // A quarter second of sound; a client that far behind skips ahead.
     let (sound, _) = tokio::sync::broadcast::channel(25);

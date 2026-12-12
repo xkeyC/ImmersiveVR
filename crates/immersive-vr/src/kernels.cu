@@ -172,6 +172,20 @@ __device__ __forceinline__ unsigned int float_to_ordered_u32(float f) {
     return u ^ mask;
 }
 
+__device__ __forceinline__ float sample_disp_rows(
+    const float* __restrict__ row0,
+    const float* __restrict__ row1,
+    int fw, float ay, float u)
+{
+    const float ux = fminf(fmaxf(u, 0.0f), (float)(fw - 1));
+    const int x0 = (int)ux;
+    const int x1 = min(x0 + 1, fw - 1);
+    const float ax = ux - (float)x0;
+    const float top = row0[x0] * (1.0f - ax) + row0[x1] * ax;
+    const float bot = row1[x0] * (1.0f - ax) + row1[x1] * ax;
+    return top * (1.0f - ay) + bot * ay;
+}
+
 __device__ __forceinline__ float sample_disp_xy(
     const float* __restrict__ disp,
     int width, int height, int fw, int fh,
@@ -181,15 +195,19 @@ __device__ __forceinline__ float sample_disp_xy(
     const float sy = height > 1 ? (float)(fh - 1) / (float)(height - 1) : 0.0f;
     const float fx = (float)x * sx;
     const float fy = (float)y * sy;
-    const int x0 = (int)fx;
-    const int x1 = min(x0 + 1, fw - 1);
     const int y0 = (int)fy;
     const int y1 = min(y0 + 1, fh - 1);
-    const float ax = fx - (float)x0;
     const float ay = fy - (float)y0;
-    const float top = disp[y0 * fw + x0] * (1.0f - ax) + disp[y0 * fw + x1] * ax;
-    const float bot = disp[y1 * fw + x0] * (1.0f - ax) + disp[y1 * fw + x1] * ax;
-    return top * (1.0f - ay) + bot * ay;
+    const float* row0 = disp + (size_t)y0 * fw;
+    const float* row1 = disp + (size_t)y1 * fw;
+    // Gentle 5-tap horizontal Gaussian [1, 4, 6, 4, 1] / 16 at 0.5 depth-texel
+    // stride eliminates sub-pixel staircase ripples along curved human contours
+    // while preserving crisp foreground/background Z-buffer occlusion edges.
+    return (sample_disp_rows(row0, row1, fw, ay, fx - 1.0f)
+          + 4.0f * sample_disp_rows(row0, row1, fw, ay, fx - 0.5f)
+          + 6.0f * sample_disp_rows(row0, row1, fw, ay, fx)
+          + 4.0f * sample_disp_rows(row0, row1, fw, ay, fx + 0.5f)
+          + sample_disp_rows(row0, row1, fw, ay, fx + 1.0f)) * (1.0f / 16.0f);
 }
 
 __device__ __forceinline__ float3 load_bgra_f3(
@@ -251,10 +269,14 @@ __device__ void rasterize_mesh_row(
 
     const float inv_q = 1.0f / 65535.0f;
     const float eye_sign = (eye == 0) ? 1.0f : -1.0f;
-    const float border_px = fmaxf(fabsf(half_disp_px) * 1.15f, (float)width * 0.015f);
-    const int max_walk = 24;
-    const int bg_margin = (width >= 2400) ? 3 : 2;
+    const float border_px = fmaxf(fabsf(half_disp_px) * 1.20f, (float)width * 0.02f);
 
+    // Pure Pico-style continuous C0 Z-buffered 3D mesh rasterization:
+    // - Back-facing folds (span <= 0) are culled so near foreground cleanly occludes
+    //   far background via exact Z-buffer ordering.
+    // - Forward-facing spans are ALWAYS rasterized continuously (no binary cliff
+    //   threshold or background-walk teleporting), eliminating horizontal sawtooth
+    //   ripples along curved human silhouettes even at high 3D strength.
     for (int xs = tid; xs < width - 1; xs += stride) {
         const float d0 = (float)s_disp[xs] * inv_q;
         const float d1 = (float)s_disp[xs + 1] * inv_q;
@@ -263,7 +285,6 @@ __device__ void rasterize_mesh_row(
         const float p0 = (float)xs + s0;
         const float p1 = (float)(xs + 1) + s1;
         const float span = p1 - p0;
-        // Back-facing fold occluded behind a foreground object (or non-finite): cull.
         if (!(span > 1e-4f) || !isfinite(span)) continue;
 
         int x_start = max((int)ceilf(p0), 0);
@@ -272,56 +293,16 @@ __device__ void rasterize_mesh_row(
         if (xs == width - 2) x_end = width - 1;
         if (x_start > x_end) continue;
 
-        const bool is_cliff = (span > 1.35f);
-        if (!is_cliff) {
-            const float inv_span = 1.0f / span;
-            for (int x = x_start; x <= x_end; x++) {
-                const float t = fminf(fmaxf(((float)x - p0) * inv_span, 0.0f), 1.0f);
-                // Real surface gets +2.0 Z priority so it always beats disocclusion fill.
-                const float z_key_f = (d0 + t * (d1 - d0)) + 2.0f;
-                const float u_val = (float)xs + t;
-                const unsigned long long packed =
-                    ((unsigned long long)float_to_ordered_u32(z_key_f) << 32) |
-                    (unsigned long long)__float_as_uint(u_val);
-                atomicMax(&s_zbuf[x], packed);
-            }
-        } else {
-            // Disocclusion gap: walk completely off the depth cliff onto pure background.
-            int bg_x = (d0 <= d1) ? xs : (xs + 1);
-            float bg_d = fminf(d0, d1);
-            const int step = (d0 <= d1) ? -1 : 1;
-            for (int w = 0; w < max_walk; w++) {
-                const int nx = bg_x + step;
-                if (nx < 0 || nx >= width) break;
-                const float nd = (float)s_disp[nx] * inv_q;
-                if (nd < bg_d - 0.002f) {
-                    bg_x = nx;
-                    bg_d = nd;
-                } else {
-                    break;
-                }
-            }
-            // Step a few extra pixels into flat background so anti-aliased foreground
-            // edge pixels never bleed into the disocclusion fill.
-            for (int m = 0; m < bg_margin; m++) {
-                const int nx = bg_x + step;
-                if (nx < 0 || nx >= width) break;
-                const float nd = (float)s_disp[nx] * inv_q;
-                if (nd <= bg_d + 0.015f) {
-                    bg_x = nx;
-                    bg_d = fminf(bg_d, nd);
-                } else {
-                    break;
-                }
-            }
-            const float u_bg = (float)bg_x;
-            // Low priority [0..1] (no +2.0 offset): only fills pixels not covered by any real surface.
+        const float inv_span = 1.0f / span;
+        for (int x = x_start; x <= x_end; x++) {
+            const float t = fminf(fmaxf(((float)x - p0) * inv_span, 0.0f), 1.0f);
+            // Offset by +1.0 so z_key_f is strictly in [1.0 .. 2.0] (> 0ULL empty sentinel).
+            const float z_key_f = (d0 + t * (d1 - d0)) + 1.0f;
+            const float u_val = (float)xs + t;
             const unsigned long long packed =
-                ((unsigned long long)float_to_ordered_u32(bg_d) << 32) |
-                (unsigned long long)__float_as_uint(u_bg);
-            for (int x = x_start; x <= x_end; x++) {
-                atomicMax(&s_zbuf[x], packed);
-            }
+                ((unsigned long long)float_to_ordered_u32(z_key_f) << 32) |
+                (unsigned long long)__float_as_uint(u_val);
+            atomicMax(&s_zbuf[x], packed);
         }
     }
     __syncthreads();
@@ -427,6 +408,190 @@ extern "C" __global__ void pico_mesh_warp_rgba(
         out[1] = (unsigned char)fminf(fmaxf(bgr.y * 255.0f + 0.5f, 0.0f), 255.0f);
         out[2] = (unsigned char)fminf(fmaxf(bgr.x * 255.0f + 0.5f, 0.0f), 255.0f);
         out[3] = 255;
+    }
+}
+
+// ---- 10-bit HDR (GL_RGB10_A2 PQ BT.2020 -> P010 BT.2020) kernels -----------
+
+__device__ __forceinline__ float3 unpack_rgb10a2(unsigned int px)
+{
+    const float inv = 1.0f / 1023.0f;
+    return make_float3(
+        (float)(px & 0x3FFu) * inv,
+        (float)((px >> 10) & 0x3FFu) * inv,
+        (float)((px >> 20) & 0x3FFu) * inv
+    );
+}
+
+__device__ __forceinline__ unsigned int pack_rgb10a2(float r, float g, float b)
+{
+    const unsigned int ri = (unsigned int)fminf(fmaxf(r * 1023.0f + 0.5f, 0.0f), 1023.0f);
+    const unsigned int gi = (unsigned int)fminf(fmaxf(g * 1023.0f + 0.5f, 0.0f), 1023.0f);
+    const unsigned int bi = (unsigned int)fminf(fmaxf(b * 1023.0f + 0.5f, 0.0f), 1023.0f);
+    return ri | (gi << 10) | (bi << 20) | (3u << 30);
+}
+
+__device__ __forceinline__ float3 sample_row_rgb10a2(
+    const unsigned int* __restrict__ row, int width, float u)
+{
+    u = fminf(fmaxf(u, 0.0f), (float)(width - 1));
+    const int i0 = (int)u;
+    const int i1 = min(i0 + 1, width - 1);
+    const float t = u - (float)i0;
+    const float3 a = unpack_rgb10a2(row[i0]);
+    const float3 b = unpack_rgb10a2(row[i1]);
+    return make_float3(
+        a.x * (1.0f - t) + b.x * t,
+        a.y * (1.0f - t) + b.y * t,
+        a.z * (1.0f - t) + b.z * t
+    );
+}
+
+// Bilinear tent-filter resize of RGB10_A2 HDR image -> RGB10_A2.
+extern "C" __global__ void resize_rgb10a2(
+    const unsigned int* __restrict__ src, int sw, int sh,
+    unsigned int* __restrict__ dst, int dw, int dh)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dw || y >= dh) return;
+    const float sx = (float)sw / (float)dw;
+    const float sy = (float)sh / (float)dh;
+    const float rx = fmaxf(sx, 1.0f);
+    const float ry = fmaxf(sy, 1.0f);
+    const float cx = (x + 0.5f) * sx - 0.5f;
+    const float cy = (y + 0.5f) * sy - 0.5f;
+    const int x0 = max((int)ceilf(cx - rx), 0);
+    const int x1 = min((int)floorf(cx + rx), sw - 1);
+    const int y0 = max((int)ceilf(cy - ry), 0);
+    const int y1 = min((int)floorf(cy + ry), sh - 1);
+    float r = 0.0f, g = 0.0f, b = 0.0f, wsum = 0.0f;
+    for (int iy = y0; iy <= y1; iy++) {
+        const float wy = fmaxf(1.0f - fabsf(iy - cy) / ry, 0.0f);
+        const unsigned int* row = src + (size_t)iy * sw;
+        for (int ix = x0; ix <= x1; ix++) {
+            const float w = wy * fmaxf(1.0f - fabsf(ix - cx) / rx, 0.0f);
+            const float3 c = unpack_rgb10a2(row[ix]);
+            r += c.x * w;
+            g += c.y * w;
+            b += c.z * w;
+            wsum += w;
+        }
+    }
+    const float inv = wsum > 0.0f ? 1.0f / wsum : 0.0f;
+    dst[(size_t)y * dw + x] = pack_rgb10a2(r * inv, g * inv, b * inv);
+}
+
+// Downscale RGB10_A2 PQ HDR image -> 8-bit BGRA for the depth model input.
+extern "C" __global__ void resize_rgb10a2_to_bgra8(
+    const unsigned int* __restrict__ src, int sw, int sh,
+    unsigned char* __restrict__ dst, int dw, int dh)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dw || y >= dh) return;
+    const float sx = (float)sw / (float)dw;
+    const float sy = (float)sh / (float)dh;
+    const float rx = fmaxf(sx, 1.0f);
+    const float ry = fmaxf(sy, 1.0f);
+    const float cx = (x + 0.5f) * sx - 0.5f;
+    const float cy = (y + 0.5f) * sy - 0.5f;
+    const int x0 = max((int)ceilf(cx - rx), 0);
+    const int x1 = min((int)floorf(cx + rx), sw - 1);
+    const int y0 = max((int)ceilf(cy - ry), 0);
+    const int y1 = min((int)floorf(cy + ry), sh - 1);
+    float r = 0.0f, g = 0.0f, b = 0.0f, wsum = 0.0f;
+    for (int iy = y0; iy <= y1; iy++) {
+        const float wy = fmaxf(1.0f - fabsf(iy - cy) / ry, 0.0f);
+        const unsigned int* row = src + (size_t)iy * sw;
+        for (int ix = x0; ix <= x1; ix++) {
+            const float w = wy * fmaxf(1.0f - fabsf(ix - cx) / rx, 0.0f);
+            const float3 c = unpack_rgb10a2(row[ix]);
+            r += c.x * w;
+            g += c.y * w;
+            b += c.z * w;
+            wsum += w;
+        }
+    }
+    const float inv = wsum > 0.0f ? 1.0f / wsum : 0.0f;
+    // Boost PQ mid-tones (~0.50 = 100 nits) into well-exposed 0..255 range for depth inference.
+    const float gain = 1.45f;
+    unsigned char* out = dst + ((size_t)y * dw + x) * 4;
+    out[0] = (unsigned char)fminf(fmaxf(b * inv * gain * 255.0f + 0.5f, 0.0f), 255.0f);
+    out[1] = (unsigned char)fminf(fmaxf(g * inv * gain * 255.0f + 0.5f, 0.0f), 255.0f);
+    out[2] = (unsigned char)fminf(fmaxf(r * inv * gain * 255.0f + 0.5f, 0.0f), 255.0f);
+    out[3] = 255;
+}
+
+// Pico 3D mesh stereo warp for 10-bit PQ BT.2020 HDR input (RGB10_A2) straight
+// to stacked 10-bit P010 (BT.2020 NCL limited range, left eye top, right eye bottom).
+extern "C" __global__ void pico_mesh_warp_p010(
+    const unsigned int* __restrict__ color,   // RGB10_A2, width x height
+    const float* __restrict__ disp,           // [fh, fw], metric inverse depth in 0..1
+    unsigned short* __restrict__ p010,        // Y (width x 2*height u16), then CbCr (width x height u16)
+    int width, int height, int fw, int fh,
+    float half_disp_px, float zero_plane)
+{
+    extern __shared__ unsigned long long s_zbuf[];
+    const int by = blockIdx.y;
+    const int eye = blockIdx.z;
+    const int y0 = by * 2;
+    if (y0 + 1 >= height) return;
+
+    const int tid = threadIdx.x;
+    const int pairs = width / 2;
+    float sum_r[16], sum_g[16], sum_b[16];
+
+    // --- Row y0 ---
+    rasterize_mesh_row((const unsigned char*)color, disp, width, height, fw, fh, half_disp_px, zero_plane, eye, y0, s_zbuf);
+    const unsigned int* row0 = color + (size_t)y0 * width;
+    unsigned short* y_out0 = p010 + ((size_t)eye * height + y0) * width;
+    for (int k = 0, bx = tid; bx < pairs && k < 16; k++, bx += blockDim.x) {
+        const int x0 = bx * 2;
+        const int x1 = x0 + 1;
+        const unsigned long long p0 = s_zbuf[x0];
+        const unsigned long long p1 = s_zbuf[x1];
+        const float u0 = (p0 != 0ULL) ? __uint_as_float((unsigned int)p0) : (float)x0;
+        const float u1 = (p1 != 0ULL) ? __uint_as_float((unsigned int)p1) : (float)x1;
+        const float3 c0 = sample_row_rgb10a2(row0, width, u0);
+        const float3 c1 = sample_row_rgb10a2(row0, width, u1);
+        const float l0 = 64.0f + 876.0f * (0.2627f * c0.x + 0.6780f * c0.y + 0.0593f * c0.z);
+        const float l1 = 64.0f + 876.0f * (0.2627f * c1.x + 0.6780f * c1.y + 0.0593f * c1.z);
+        y_out0[x0] = (unsigned short)((unsigned int)fminf(fmaxf(l0 + 0.5f, 0.0f), 1023.0f) << 6);
+        y_out0[x1] = (unsigned short)((unsigned int)fminf(fmaxf(l1 + 0.5f, 0.0f), 1023.0f) << 6);
+        sum_r[k] = c0.x + c1.x;
+        sum_g[k] = c0.y + c1.y;
+        sum_b[k] = c0.z + c1.z;
+    }
+    __syncthreads();
+
+    // --- Row y1 ---
+    const int y1 = y0 + 1;
+    rasterize_mesh_row((const unsigned char*)color, disp, width, height, fw, fh, half_disp_px, zero_plane, eye, y1, s_zbuf);
+    const unsigned int* row1 = color + (size_t)y1 * width;
+    unsigned short* y_out1 = p010 + ((size_t)eye * height + y1) * width;
+    unsigned short* uv_row = p010 + (size_t)width * 2 * height + ((size_t)eye * (height / 2) + by) * width;
+    for (int k = 0, bx = tid; bx < pairs && k < 16; k++, bx += blockDim.x) {
+        const int x0 = bx * 2;
+        const int x1 = x0 + 1;
+        const unsigned long long p0 = s_zbuf[x0];
+        const unsigned long long p1 = s_zbuf[x1];
+        const float u0 = (p0 != 0ULL) ? __uint_as_float((unsigned int)p0) : (float)x0;
+        const float u1 = (p1 != 0ULL) ? __uint_as_float((unsigned int)p1) : (float)x1;
+        const float3 c0 = sample_row_rgb10a2(row1, width, u0);
+        const float3 c1 = sample_row_rgb10a2(row1, width, u1);
+        const float l0 = 64.0f + 876.0f * (0.2627f * c0.x + 0.6780f * c0.y + 0.0593f * c0.z);
+        const float l1 = 64.0f + 876.0f * (0.2627f * c1.x + 0.6780f * c1.y + 0.0593f * c1.z);
+        y_out1[x0] = (unsigned short)((unsigned int)fminf(fmaxf(l0 + 0.5f, 0.0f), 1023.0f) << 6);
+        y_out1[x1] = (unsigned short)((unsigned int)fminf(fmaxf(l1 + 0.5f, 0.0f), 1023.0f) << 6);
+
+        const float r = (sum_r[k] + c0.x + c1.x) * 0.25f;
+        const float g = (sum_g[k] + c0.y + c1.y) * 0.25f;
+        const float b = (sum_b[k] + c0.z + c1.z) * 0.25f;
+        const float cb = 512.0f + 896.0f * (-0.139630f * r - 0.360370f * g + 0.500000f * b);
+        const float cr = 512.0f + 896.0f * (0.500000f * r - 0.459786f * g - 0.040214f * b);
+        uv_row[x0] = (unsigned short)((unsigned int)fminf(fmaxf(cb + 0.5f, 0.0f), 1023.0f) << 6);
+        uv_row[x1] = (unsigned short)((unsigned int)fminf(fmaxf(cr + 0.5f, 0.0f), 1023.0f) << 6);
     }
 }
 

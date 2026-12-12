@@ -236,92 +236,133 @@ mod platform {
         io::Read,
         os::unix::process::CommandExt,
         process::{Command, Stdio},
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Mutex,
+        },
     };
 
+    const VIRTUAL_SINK: &str = "immersive_vr_virtual";
+    const VIRTUAL_MONITOR: &str = "immersive_vr_virtual.monitor";
+
+    static CAPTURE_DEVICE: Mutex<Option<String>> = Mutex::new(None);
+    static CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
+
+    fn current_capture_device() -> String {
+        CAPTURE_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| "@DEFAULT_MONITOR@".to_string())
+    }
+
+    fn set_capture_device(dev: Option<&str>) {
+        *CAPTURE_DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = dev.map(str::to_string);
+        CAPTURE_GEN.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(super) fn capture(packets: &broadcast::Sender<Arc<AudioPacket>>) -> Result<()> {
-        let mut cmd = Command::new("parec");
-        cmd.args([
-            "--format=s16le",
-            &format!("--rate={SAMPLE_RATE}"),
-            &format!("--channels={CHANNELS}"),
-            "--latency-msec=10",
-            "-d",
-            "@DEFAULT_MONITOR@",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-        // SAFETY: async-signal-safe prctl syscall before exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            });
-        }
-        let mut child = cmd
-            .spawn()
-            .context("spawning parec (install pulseaudio/pipewire-pulse for headset audio)")?;
-        tracing::info!("audio: PipeWire/PulseAudio monitor loopback (@DEFAULT_MONITOR@)");
-        let mut stdout = child.stdout.take().context("parec stdout")?;
         let packet_bytes = PACKET_FRAMES * CHANNELS * 2;
         loop {
-            let mut pcm = vec![0u8; packet_bytes];
-            if let Err(err) = stdout.read_exact(&mut pcm) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err).context("reading parec PCM stream");
+            let gen = CAPTURE_GEN.load(Ordering::Acquire);
+            let device = current_capture_device();
+            let mut cmd = Command::new("parec");
+            cmd.args([
+                "--format=s16le",
+                &format!("--rate={SAMPLE_RATE}"),
+                &format!("--channels={CHANNELS}"),
+                "--latency-msec=10",
+                "-d",
+                &device,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+            // SAFETY: async-signal-safe prctl syscall before exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    Ok(())
+                });
             }
-            let _ = packets.send(Arc::new(AudioPacket {
-                timestamp_us: unix_us(),
-                pcm,
-            }));
+            let mut child = cmd
+                .spawn()
+                .context("spawning parec (install pulseaudio/pipewire-pulse for headset audio)")?;
+            tracing::info!(%device, "audio: PipeWire/PulseAudio monitor loopback");
+            let mut stdout = child.stdout.take().context("parec stdout")?;
+            let mut switched = false;
+            loop {
+                if CAPTURE_GEN.load(Ordering::Acquire) != gen {
+                    switched = true;
+                    break;
+                }
+                let mut pcm = vec![0u8; packet_bytes];
+                if let Err(err) = stdout.read_exact(&mut pcm) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if CAPTURE_GEN.load(Ordering::Acquire) != gen {
+                        switched = true;
+                        break;
+                    }
+                    tracing::warn!(%err, %device, "parec stream ended; retrying");
+                    std::thread::sleep(Duration::from_millis(300));
+                    break;
+                }
+                let _ = packets.send(Arc::new(AudioPacket {
+                    timestamp_us: unix_us(),
+                    pcm,
+                }));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            if !switched {
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
+    }
+
+    struct VirtualMuteState {
+        prev_sink: String,
+        module_id: String,
     }
 
     pub(super) fn start_pc_mute(
         controls: Arc<Controls>,
         clients: Arc<AtomicUsize>,
     ) -> Result<PcMute> {
-        // On Linux (PulseAudio / pipewire-pulse), muting `@DEFAULT_SINK@` also
-        // silences `@DEFAULT_MONITOR@`, which cuts off headset audio captured by
-        // `parec`. Skip sink muting by default unless explicitly opted in via
-        // `IVR_LINUX_ALLOW_SINK_MUTE=1`.
-        let allow_sink_mute = std::env::var("IVR_LINUX_ALLOW_SINK_MUTE")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        if !allow_sink_mute {
-            tracing::info!(
-                "audio: Linux PC speaker auto-mute disabled by default (muting @DEFAULT_SINK@ would silence @DEFAULT_MONITOR@; set IVR_LINUX_ALLOW_SINK_MUTE=1 to force)"
-            );
-            return Ok(PcMute {
-                stop: Arc::new(AtomicBool::new(false)),
-                worker: None,
-            });
-        }
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let worker = std::thread::Builder::new()
             .name("pc-mute".into())
             .spawn(move || {
-                let mut restore: Option<bool> = None;
+                let mut active: Option<VirtualMuteState> = None;
+                let mut last_recheck = std::time::Instant::now();
                 loop {
                     let quit = stopping.load(Ordering::Acquire);
                     let want =
                         !quit && controls.get().0.mute_pc && clients.load(Ordering::Acquire) > 0;
-                    if want != restore.is_some() {
-                        if want {
-                            if let Some(prev) = get_default_sink_mute() {
-                                if set_default_sink_mute(true) {
-                                    restore = Some(prev);
-                                    tracing::info!(muted = true, "PC speakers");
-                                }
-                            }
-                        } else {
-                            let prev = restore.take().unwrap_or(false);
-                            if set_default_sink_mute(prev) {
-                                tracing::info!(muted = prev, "PC speakers");
-                            }
+                    if want && active.is_none() {
+                        if let Some(state) = enable_virtual_mute() {
+                            set_capture_device(Some(VIRTUAL_MONITOR));
+                            tracing::info!(
+                                prev_sink = %state.prev_sink,
+                                "PC speakers muted via PipeWire/PulseAudio virtual null sink"
+                            );
+                            active = Some(state);
                         }
+                    } else if !want {
+                        if let Some(state) = active.take() {
+                            disable_virtual_mute(&state);
+                            set_capture_device(None);
+                            tracing::info!(
+                                restored_sink = %state.prev_sink,
+                                "PC speakers restored"
+                            );
+                        }
+                    } else if active.is_some() && last_recheck.elapsed() >= Duration::from_secs(2) {
+                        // Catch any newly opened audio streams that still bound to the old sink.
+                        move_all_sink_inputs(VIRTUAL_SINK);
+                        last_recheck = std::time::Instant::now();
                     }
                     if quit {
                         return;
@@ -335,25 +376,57 @@ mod platform {
         })
     }
 
-    fn get_default_sink_mute() -> Option<bool> {
+    fn pactl_output(args: &[&str]) -> Option<String> {
         let out = Command::new("pactl")
             .env("LC_ALL", "C")
-            .args(["get-sink-mute", "@DEFAULT_SINK@"])
+            .args(args)
             .output()
             .ok()?;
         if !out.status.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        Some(text.to_ascii_lowercase().contains("yes"))
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    fn set_default_sink_mute(mute: bool) -> bool {
-        Command::new("pactl")
-            .env("LC_ALL", "C")
-            .args(["set-sink-mute", "@DEFAULT_SINK@", if mute { "1" } else { "0" }])
-            .status()
-            .is_ok_and(|s| s.success())
+    fn enable_virtual_mute() -> Option<VirtualMuteState> {
+        let prev_sink = pactl_output(&["get-default-sink"])?;
+        if prev_sink.is_empty() || prev_sink == VIRTUAL_SINK {
+            return None;
+        }
+        let module_id = pactl_output(&[
+            "load-module",
+            "module-null-sink",
+            &format!("sink_name={VIRTUAL_SINK}"),
+            "sink_properties=device.description=ImmersiveVR_Virtual_Audio",
+        ])?;
+        if module_id.is_empty() {
+            return None;
+        }
+        let _ = pactl_output(&["set-default-sink", VIRTUAL_SINK]);
+        move_all_sink_inputs(VIRTUAL_SINK);
+        Some(VirtualMuteState {
+            prev_sink,
+            module_id,
+        })
+    }
+
+    fn disable_virtual_mute(state: &VirtualMuteState) {
+        let _ = pactl_output(&["set-default-sink", &state.prev_sink]);
+        move_all_sink_inputs(&state.prev_sink);
+        let _ = pactl_output(&["unload-module", &state.module_id]);
+    }
+
+    fn move_all_sink_inputs(target_sink: &str) {
+        let Some(list) = pactl_output(&["list", "short", "sink-inputs"]) else {
+            return;
+        };
+        for line in list.lines() {
+            if let Some(id) = line.split_whitespace().next() {
+                if id.chars().all(|c| c.is_ascii_digit()) {
+                    let _ = pactl_output(&["move-sink-input", id, target_sink]);
+                }
+            }
+        }
     }
 }
 

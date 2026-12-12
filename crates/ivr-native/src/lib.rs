@@ -71,7 +71,7 @@ pub struct Config {
     pub depth_model: String,
     pub stereo_mode: String,
     pub stereo_models: PathBuf,
-    pub depth_size: String,
+    pub depth_size: Option<String>,
     pub providers: String,
     /// 0 = the primary monitor.
     pub monitor: usize,
@@ -97,7 +97,7 @@ impl Default for Config {
             depth_model: "pico".into(),
             stereo_mode: "pico".into(),
             stereo_models: "models/stereo".into(),
-            depth_size: "770x434".into(),
+            depth_size: None,
             providers: "trt,cuda,dml,cpu".into(),
             monitor: 0,
             fps: 60,
@@ -262,7 +262,7 @@ fn init(config: &Config) -> Result<()> {
         depth_model: config.depth_model.clone(),
         stereo_mode,
         stereo_models: config.stereo_models.clone(),
-        depth_size: engines::parse_size(&config.depth_size)?,
+        depth_size: engines::resolve_depth_size(config.depth_size.as_deref(), &config.depth_model)?,
         providers: Provider::parse_list(&config.providers)?,
         divergence: config.divergence,
         convergence: config.convergence,
@@ -274,6 +274,10 @@ fn init(config: &Config) -> Result<()> {
         resolution: config.resolution,
         codec: Codec::Hevc,
         mute_pc: false,
+        fps: config.fps,
+        hdr: false,
+        hdr_max_nits: 1000.0,
+        hdr_min_nits: 0.0,
     }));
     let latest = Arc::new(LatestFrame::default());
     let capture = if config.synthetic {

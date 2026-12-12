@@ -1,0 +1,30 @@
+[package]
+name = "ivr-android"
+description = "Standalone OpenXR + Vulkan + MediaCodec + AAudio APK client for ImmersiveVR (Quest / PICO / Android XR)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ivr_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+ash = "0.38"
+futures-util = "0.3"
+ivr-xr-core = { path = "../ivr-xr-core" }
+openxr = { version = "0.23", default-features = false, features = ["loaded"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "time"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tracing.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.15"
+log = "0.4"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }

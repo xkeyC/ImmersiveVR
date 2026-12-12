@@ -10,9 +10,27 @@
       system = "x86_64-linux";
       pkgs = import nixpkgs {
         inherit system;
-        config.allowUnfree = true;
+        config = {
+          allowUnfree = true;
+          android_sdk.accept_license = true;
+        };
       };
       lib = pkgs.lib;
+
+      # Android SDK / NDK toolchain (same versions as droiddeck-dev for Nix store cache reuse)
+      ndkVersion = "30.0.16248370";
+      buildToolsVersion = "35.0.1";
+      android = pkgs.androidenv.composeAndroidPackages {
+        platformVersions = [ "34" ];
+        buildToolsVersions = [ "34.0.0" "35.0.0" buildToolsVersion ];
+        cmakeVersions = [ "3.22.1" ];
+        includeNDK = true;
+        ndkVersions = [ ndkVersion ];
+        includeEmulator = false;
+        includeSystemImages = false;
+        includeSources = false;
+      };
+      androidSdk = "${android.androidsdk}/libexec/android-sdk";
 
       # ONNX Runtime 1.30.0 GPU (CUDA 13 + TensorRT 10 provider)
       ortVersion = "1.30.0";
@@ -81,6 +99,9 @@
         libGL
         dbus
         pipewire
+        vulkan-loader
+        openxr-loader
+        libuuid
       ];
 
       allRuntimeLibs = [
@@ -101,7 +122,8 @@
       runtimeLibPath = "/run/opengl-driver/lib:${lib.makeLibraryPath allRuntimeLibs}";
     in
     {
-      devShells.${system}.default = pkgs.mkShell {
+      devShells.${system} = {
+      default = pkgs.mkShell {
         packages = with pkgs; [
           rustc
           cargo
@@ -133,9 +155,60 @@
 
         shellHook = ''
           export LD_LIBRARY_PATH="${runtimeLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          echo "[ImmersiveVR nix develop] CUDA 13 + cuDNN 9 + TensorRT 10.16 + ONNX Runtime ${ortVersion}"
+          echo "[ImmersiveVR nix develop] CUDA 13 + cuDNN 9 + TensorRT 10.16 + ONNX Runtime ${ortVersion} + OpenXR/Vulkan"
           echo "  ORT_DYLIB_PATH=$ORT_DYLIB_PATH"
         '';
+      };
+
+      android = pkgs.mkShellNoCC {
+        packages = with pkgs; [
+          jdk17
+          android.androidsdk
+          rustup
+          cargo-ndk
+          gcc
+          pkg-config
+          python3
+          unzip
+          zip
+          which
+          android-tools
+        ];
+
+        ANDROID_HOME = androidSdk;
+        ANDROID_SDK_ROOT = androidSdk;
+        ANDROID_NDK_ROOT = "${androidSdk}/ndk/${ndkVersion}";
+        JAVA_HOME = "${pkgs.jdk17}/lib/openjdk";
+
+        shellHook = ''
+          for v in $(env | grep -oE '^(CC|CXX|CPP|AR|AS|LD|NM|OBJCOPY|OBJDUMP|RANLIB|READELF|SIZE|STRINGS|STRIP)(_FOR_[A-Z]+)?=' | tr -d =); do
+            unset "$v"
+          done
+          shim="$HOME/.cache/immersivevr-android/$(basename ${android.androidsdk})"
+          if [ ! -e "$shim/.complete" ]; then
+            [ -e "$shim" ] && chmod -R u+w "$shim" && rm -rf "$shim"
+            mkdir -p "$shim/build-tools"
+            for entry in ${androidSdk}/*; do
+              [ "$(basename "$entry")" = build-tools ] || ln -s "$entry" "$shim/$(basename "$entry")"
+            done
+            for version in ${androidSdk}/build-tools/*; do
+              dir="$shim/build-tools/$(basename "$version")"
+              cp -rs "$(readlink -f "$version")" "$dir"
+              chmod -R u+w "$dir"
+              rm -f "$dir/apksigner"
+              printf '#!/bin/sh\nexec %s -jar %s "$@"\n' "${pkgs.jdk17}/bin/java" \
+                "$(readlink -f "$version")/lib/apksigner.jar" > "$dir/apksigner"
+              chmod +x "$dir/apksigner"
+            done
+            touch "$shim/.complete"
+          fi
+          export ANDROID_HOME="$shim" ANDROID_SDK_ROOT="$shim"
+          export GRADLE_OPTS="''${GRADLE_OPTS:-} -Dorg.gradle.project.android.aapt2FromMavenOverride=${androidSdk}/build-tools/${buildToolsVersion}/aapt2"
+          export RUSTUP_HOME="''${RUSTUP_HOME:-$HOME/.rustup}"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "[ImmersiveVR Android OpenXR] SDK 34 + NDK ${ndkVersion} + cargo-ndk + JDK 17"
+        '';
+      };
       };
     };
 }

@@ -1,0 +1,22 @@
+[package]
+name = "ivr-pcvr"
+description = "Native OpenXR + Vulkan PCVR client for ImmersiveVR (Linux & Windows, no Unity)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ivr-pcvr"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+ash = "0.38"
+clap.workspace = true
+cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "fallback-dynamic-loading", "cuda-12020"] }
+depth-infer.workspace = true
+immersive-vr = { path = "../immersive-vr" }
+ivr-xr-core = { path = "../ivr-xr-core" }
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -57,7 +57,9 @@ use std::{
 };
 
 /// Frames a client may have waiting before it drops to the next keyframe.
-const MAX_BACKLOG: usize = 3;
+/// 6 frames (~100 ms at 60 fps) absorbs normal Wi-Fi retransmit jitter at
+/// 100 Mbps 4K-per-eye without triggering unnecessary IDR freeze-and-recover cycles.
+const MAX_BACKLOG: usize = 6;
 
 #[derive(Deserialize)]
 struct Ping {
@@ -126,6 +128,8 @@ pub async fn serve(
     for host in &hosts {
         tracing::info!("serving on {scheme}://{host}:{port}/");
     }
+    let is_tls = matches!(transport, Transport::Https(_));
+    tokio::spawn(run_lan_discovery(port, is_tls));
     match transport {
         Transport::Https(certificate) => {
             tracing::info!(
@@ -137,7 +141,12 @@ pub async fn serve(
                 certificate.key_pem,
             )
             .await?;
-            axum_server::bind_rustls(address, tls)
+            // Enable TCP_NODELAY under TLS so small messages (10 ms audio, pongs)
+            // and trailing TLS records of 4K video frames never hit 40 ms Nagle stalls.
+            let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls)
+                .acceptor(axum_server::accept::NoDelayAcceptor::new());
+            axum_server::bind(address)
+                .acceptor(acceptor)
                 .serve(app.into_make_service())
                 .await?;
         }
@@ -202,8 +211,10 @@ async fn serve_client(socket: &mut WebSocket, state: &mut AppState) -> anyhow::R
                 }
                 let info = state.stream.borrow_and_update().clone();
                 if let Some(info) = info {
-                    generation = info.generation;
-                    synced = false;
+                    if info.generation != generation {
+                        generation = info.generation;
+                        synced = false;
+                    }
                     let text = serde_json::to_string(info.as_ref())?;
                     if socket.send(Message::Text(text.into())).await.is_err() {
                         break;
@@ -273,8 +284,9 @@ async fn serve_client(socket: &mut WebSocket, state: &mut AppState) -> anyhow::R
                     } else {
                         match serde_json::from_str::<SettingsUpdate>(&text) {
                             Ok(update) => {
-                                tracing::info!(?update, "client settings");
-                                state.controls.apply(update);
+                                if state.controls.apply(update) {
+                                    tracing::info!(?update, "client settings");
+                                }
                             }
                             Err(error) => tracing::debug!(%error, "ignoring client message"),
                         }
@@ -294,4 +306,45 @@ fn unix_us() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or_default()
+}
+
+/// Responds to UDP LAN discovery probes (`"IVR_DISCOVER"`) from the standalone
+/// OpenXR APK client so headsets can connect without typing an IP address.
+async fn run_lan_discovery(port: u16, tls: bool) {
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let socket = match tokio::net::UdpSocket::bind(bind_addr).await {
+        Ok(s) => s,
+        Err(error) => {
+            tracing::debug!(%error, port, "UDP LAN discovery socket unavailable");
+            return;
+        }
+    };
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .or_else(|_| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
+        .unwrap_or_else(|_| "ImmersiveVR PC".to_string());
+    let reply = serde_json::json!({
+        "app": "immersive-vr",
+        "name": hostname,
+        "port": port,
+        "tls": tls,
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+    .to_string();
+    tracing::info!(port, "UDP LAN discovery responder active");
+
+    let mut buf = [0u8; 64];
+    loop {
+        match socket.recv_from(&mut buf).await {
+            Ok((n, peer)) => {
+                if &buf[..n] == b"IVR_DISCOVER" {
+                    let _ = socket.send_to(reply.as_bytes(), peer).await;
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "UDP LAN discovery recv error");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
 }

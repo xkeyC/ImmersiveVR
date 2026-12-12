@@ -44,11 +44,44 @@ pub struct Engines {
     pub delta_scale: f32,
 }
 
-/// "WxH" as a size.
+/// Default depth input size per model family:
+/// - `pico`: `1024x576` (16:9, exact multiples of 32 for sharp 3D mesh boundaries)
+/// - `dav2s` / others: `770x434` (matches legacy `iw3_mlbw_l2_*_770x434`)
+pub fn default_depth_size(depth_model: &str) -> (usize, usize) {
+    if depth_model.eq_ignore_ascii_case("pico") {
+        (1024, 576)
+    } else {
+        (770, 434)
+    }
+}
+
+/// Resolve an optional CLI/config depth size (accepts `"WxH"` or width shorthand like `"1024"`).
+pub fn resolve_depth_size(size: Option<&str>, depth_model: &str) -> Result<(usize, usize)> {
+    match size.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => parse_size(text),
+        None => Ok(default_depth_size(depth_model)),
+    }
+}
+
+/// `"WxH"` or single-width shorthand (e.g. `"1024"` -> `1024x576`, 16:9 rounded to multiples of 32).
 pub fn parse_size(size: &str) -> Result<(usize, usize)> {
-    size.split_once(['x', 'X'])
-        .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
-        .with_context(|| format!("a size is WxH, got {size:?}"))
+    let trimmed = size.trim();
+    if let Some((w, h)) = trimmed.split_once(['x', 'X']) {
+        return Ok((
+            w.trim()
+                .parse()
+                .with_context(|| format!("invalid width in size {size:?}"))?,
+            h.trim()
+                .parse()
+                .with_context(|| format!("invalid height in size {size:?}"))?,
+        ));
+    }
+    let w: usize = trimmed
+        .parse()
+        .with_context(|| format!("expected WxH or width (e.g. 1024x576 or 1024), got {size:?}"))?;
+    anyhow::ensure!(w >= 32, "depth width must be >= 32, got {w}");
+    let h = (((w as f64 * 9.0 / 16.0) / 32.0).round() as usize * 32).max(32);
+    Ok((w, h))
 }
 
 /// Loads and warms up the models (ONNX Runtime must be initialized) and the
@@ -136,8 +169,8 @@ pub fn load(options: &EngineOptions) -> Result<Engines> {
             tracing::info!(levels = stereo.len(), provider = %stereo[0].provider(), "iw3 mlbw_l2 ready");
         } else {
             let disp = GpuDisparity::new(&stream, depth_width, depth_height)?;
-            gpu.pico_warp_nv12(&stream, &picture, &disp, options.divergence, 0.85, &mut frame)?;
-            tracing::info!("stereo: Pico 3D mesh Z-buffer projection (CUDA) ready");
+            gpu.pico_warp_nv12(&stream, &picture, &disp, options.divergence, 0.46, &mut frame)?;
+            tracing::info!("stereo: Pico continuous 3D mesh Z-buffer projection (CUDA) ready");
         }
     }
     Ok(Engines {
@@ -146,4 +179,20 @@ pub fn load(options: &EngineOptions) -> Result<Engines> {
         gpu,
         delta_scale,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_size_defaults_and_shorthand() {
+        assert_eq!(resolve_depth_size(None, "pico").unwrap(), (1024, 576));
+        assert_eq!(resolve_depth_size(None, "dav2s").unwrap(), (770, 434));
+        assert_eq!(resolve_depth_size(Some("1024"), "pico").unwrap(), (1024, 576));
+        assert_eq!(
+            resolve_depth_size(Some("770x434"), "pico").unwrap(),
+            (770, 434)
+        );
+    }
 }

@@ -85,10 +85,9 @@ struct PortalKeepAlive {
 impl Drop for PortalKeepAlive {
     fn drop(&mut self) {
         if let (Some(rt), Some(session)) = (self.rt.as_ref(), self.session.take()) {
-            let _ = rt.block_on(tokio::time::timeout(
-                Duration::from_secs(2),
-                session.close(),
-            ));
+            let _ = rt.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+            });
         }
         drop(self.proxy.take());
         drop(self.rt.take());
@@ -685,6 +684,7 @@ fn spawn_pipewire_gst(
     width: usize,
     height: usize,
     fps: u32,
+    use_dmabuf: bool,
 ) -> Result<Child> {
     let cap_fps = fps.max(1);
     let mut args: Vec<String> = vec!["-q".into(), "pipewiresrc".into()];
@@ -696,39 +696,91 @@ fn spawn_pipewire_gst(
         "stream-properties=props,node.dont-fallback=(boolean)true,node.dont-reconnect=(boolean)true"
             .into(),
         "do-timestamp=true".into(),
-        "max-buffers=6".into(),
-        "!".into(),
-        // Cap compositor screencast push rate to the requested stream fps (e.g. 60 Hz
-        // instead of 240 Hz on high-refresh OLED/VRR monitors) so KWin isn't hammered
-        // with 4x redundant 4K readbacks that cause monitor VRR flicker and frame drops.
-        format!("video/x-raw,max-framerate={cap_fps}/1"),
-        "!".into(),
-        "queue".into(),
-        "max-size-buffers=2".into(),
-        "leaky=downstream".into(),
-        "!".into(),
     ]);
-    if let Some(c) = crop.filter(|c| !c.is_empty()) {
+    if use_dmabuf {
+        // Zero-copy DMA-BUF path with PipeWire explicit sync (Spa:Enum:Data:SyncObj):
+        // KWin exports its GPU framebuffer directly without synchronous glReadPixels on
+        // the compositor thread (which stalls 240 Hz HDR compositing and causes black
+        // screen flashes on NVIDIA). EGL/GL detiles and downloads in gst-launch-1.0's
+        // own process before handing BGRx to the pipe.
         args.extend([
-            "videocrop".into(),
-            format!("left={}", c.left),
-            format!("top={}", c.top),
-            format!("right={}", c.right),
-            format!("bottom={}", c.bottom),
+            "!".into(),
+            format!("video/x-raw(memory:DMABuf),max-framerate={cap_fps}/1"),
+            "!".into(),
+            "glupload".into(),
+            "!".into(),
+            "glcolorconvert".into(),
+            "!".into(),
+            "gldownload".into(),
             "!".into(),
         ]);
+        if let Some(c) = crop.filter(|c| !c.is_empty()) {
+            args.extend([
+                "videocrop".into(),
+                format!("left={}", c.left),
+                format!("top={}", c.top),
+                format!("right={}", c.right),
+                format!("bottom={}", c.bottom),
+                "!".into(),
+            ]);
+        }
+        args.extend([
+            "videoscale".into(),
+            "!".into(),
+            format!("video/x-raw,format=BGRA,width={width},height={height}"),
+            "!".into(),
+            // Place leaky queue AFTER gldownload so DMA-BUF handles & fences return to
+            // KWin immediately instead of sitting queued behind pipe writes.
+            "queue".into(),
+            "max-size-buffers=2".into(),
+            "max-size-bytes=0".into(),
+            "max-size-time=0".into(),
+            "leaky=downstream".into(),
+            "!".into(),
+            "fdsink".into(),
+            "fd=1".into(),
+            "sync=false".into(),
+        ]);
+    } else {
+        // CPU MemFd fallback (used if DMA-BUF/EGL is unavailable or IVR_PW_DMABUF=0).
+        args.extend([
+            "always-copy=true".into(),
+            "max-buffers=8".into(),
+            "!".into(),
+            format!("video/x-raw,max-framerate={cap_fps}/1"),
+            "!".into(),
+            // Disable byte/time caps: GStreamer's default max-size-bytes=10 MB is smaller
+            // than a single 33.2 MB 4K frame, which caused permanent queue overruns.
+            "queue".into(),
+            "max-size-buffers=2".into(),
+            "max-size-bytes=0".into(),
+            "max-size-time=0".into(),
+            "leaky=downstream".into(),
+            "!".into(),
+        ]);
+        if let Some(c) = crop.filter(|c| !c.is_empty()) {
+            args.extend([
+                "videocrop".into(),
+                format!("left={}", c.left),
+                format!("top={}", c.top),
+                format!("right={}", c.right),
+                format!("bottom={}", c.bottom),
+                "!".into(),
+            ]);
+        }
+        args.extend([
+            "videoconvert".into(),
+            "n-threads=4".into(),
+            "!".into(),
+            "videoscale".into(),
+            "!".into(),
+            format!("video/x-raw,format=BGRx,width={width},height={height}"),
+            "!".into(),
+            "fdsink".into(),
+            "fd=1".into(),
+            "sync=false".into(),
+        ]);
     }
-    args.extend([
-        "videoconvert".into(),
-        "n-threads=4".into(),
-        "!".into(),
-        "videoscale".into(),
-        "!".into(),
-        format!("video/x-raw,format=BGRx,width={width},height={height}"),
-        "!".into(),
-        "fdsink".into(),
-        "fd=1".into(),
-    ]);
 
     let mut cmd = Command::new("gst-launch-1.0");
     cmd.args(&args)
@@ -932,12 +984,41 @@ pub(super) fn start(
         .ok()
         .and_then(|s| s.parse::<u32>().ok());
 
+    // Sunshine-style zero-copy DRM/KMS capture (avoids KWin PipeWire screencast &
+    // NVIDIA HDR black-screen flashes completely). Used explicitly with IVR_CAPTURE=kms
+    // or automatically in `auto` mode whenever CAP_SYS_ADMIN / `ivr-kms-fd` is enabled.
+    if mode == "kms" {
+        return crate::capture_kms::start_kms(&monitor.name, fps, latest, gpu);
+    }
+    if mode == "auto" && explicit_pw_node.is_none() {
+        match crate::capture_kms::start_kms(&monitor.name, fps, latest.clone(), gpu.clone()) {
+            Ok(cap) => return Ok(cap),
+            Err(err) => {
+                tracing::info!(
+                    reason = %err,
+                    "DRM/KMS capture unavailable; falling back to desktop portal (to enable zero-flash KMS capture, grant CAP_SYS_ADMIN to ivr-kms-fd)"
+                );
+            }
+        }
+    }
+
     let mut child_guard = ChildGuard(Vec::new());
     let mut portal_keepalive: Option<PortalKeepAlive> = None;
 
+    let use_pw_dmabuf = std::env::var("IVR_PW_DMABUF")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+
     let (backend_name, reader_child) = if let Some(node_id) = explicit_pw_node {
-        let child = spawn_pipewire_gst(node_id, None, None, width, height, fps)?;
-        ("pipewire(node)", child)
+        let child = spawn_pipewire_gst(node_id, None, None, width, height, fps, use_pw_dmabuf)?;
+        (
+            if use_pw_dmabuf {
+                "pipewire(node,dmabuf)"
+            } else {
+                "pipewire(node,memfd)"
+            },
+            child,
+        )
     } else if mode == "screencopy"
         || (mode == "auto"
             && std::env::var_os("NIRI_SOCKET").is_some()
@@ -958,10 +1039,18 @@ pub(super) fn start(
             width,
             height,
             fps,
+            use_pw_dmabuf,
         )?;
         // `pw_fd` has been dup2'd into the child; drop parent copy after spawn.
         portal_keepalive = portal._keepalive;
-        ("wayland-portal(pipewire)", child)
+        (
+            if use_pw_dmabuf {
+                "wayland-portal(pipewire-dmabuf)"
+            } else {
+                "wayland-portal(pipewire-memfd)"
+            },
+            child,
+        )
     } else if mode == "x11" || std::env::var_os("DISPLAY").is_some() {
         let child = spawn_x11grab(&monitor, fps)?;
         ("x11grab(ffmpeg)", child)
@@ -983,6 +1072,11 @@ pub(super) fn start(
         .stdout
         .take()
         .context("capture process has no stdout")?;
+    // Enlarge the kernel pipe buffer from 64 KB to 1 MB so 33 MB 4K frames
+    // stream out of GStreamer without stalling pipewiresrc.
+    unsafe {
+        let _ = libc::fcntl(stdout.as_raw_fd(), libc::F_SETPIPE_SZ, 1024 * 1024);
+    }
     if let Some(stderr) = child_guard.0[0].stderr.take() {
         spawn_stderr_log(stderr, "linux-capture");
     }

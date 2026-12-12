@@ -33,6 +33,17 @@ impl Codec {
     /// `bitrate_mbps` (encoders reject a level whose bitrate cap is below
     /// the requested rate).
     pub fn level(self, width: usize, height: usize, fps: u32, bitrate_mbps: u32) -> Level {
+        self.level_with_hdr(width, height, fps, bitrate_mbps, false)
+    }
+
+    pub fn level_with_hdr(
+        self,
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate_mbps: u32,
+        hdr_10bit: bool,
+    ) -> Level {
         let (w, h, rate) = (width as u64, height as u64, fps as u64);
         let samples = w * h;
         let kbps = bitrate_mbps as u64 * 1000;
@@ -57,10 +68,15 @@ impl Codec {
                         && kbps <= max_br
                 };
                 let &(name, idc, ..) = LEVELS.iter().find(fits).unwrap_or(LEVELS.last().unwrap());
+                let codec_string = if hdr_10bit {
+                    format!("hvc1.2.4.L{idc}.B0")
+                } else {
+                    format!("hvc1.1.6.L{idc}.B0")
+                };
                 Level {
                     name,
                     nvenc: idc,
-                    codec_string: format!("hvc1.1.6.L{idc}.B0"),
+                    codec_string,
                 }
             }
             Codec::Av1 => {
@@ -86,10 +102,11 @@ impl Codec {
                         && kbps <= max_br
                 };
                 let &(name, idx, ..) = LEVELS.iter().find(fits).unwrap_or(LEVELS.last().unwrap());
+                let bits = if hdr_10bit { "10" } else { "08" };
                 Level {
                     name,
                     nvenc: idx,
-                    codec_string: format!("av01.0.{idx:02}M.08"),
+                    codec_string: format!("av01.0.{idx:02}M.{bits}"),
                 }
             }
         }

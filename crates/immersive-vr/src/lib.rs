@@ -8,10 +8,14 @@
 
 pub mod audio;
 pub mod capture;
+#[cfg(target_os = "linux")]
+pub(crate) mod capture_kms;
 pub mod codec;
 pub mod encoder;
 pub mod engines;
 pub mod gpu;
+#[cfg(target_os = "linux")]
+pub(crate) mod kms_drm;
 pub mod pipeline;
 pub mod server;
 pub mod tls;

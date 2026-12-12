@@ -104,16 +104,28 @@ pub struct Settings {
     pub codec: Codec,
     /// Mute the PC's speakers while a client listens (the sound still goes to it).
     pub mute_pc: bool,
+    /// Target capture and stream frame rate (15..=240 Hz).
+    pub fps: u32,
+    /// Allow HDR capture & 10-bit PQ streaming when PC monitor is in HDR.
+    pub hdr: bool,
+    /// Manual HDR peak luminance calibration (0..=1000 nits).
+    pub hdr_max_nits: f32,
+    /// Manual HDR black floor calibration (0..=1000 nits).
+    pub hdr_min_nits: f32,
 }
 
 /// A client's change request; absent fields stay as they are.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub struct SettingsUpdate {
     pub divergence: Option<f32>,
     pub convergence: Option<f32>,
     pub resolution: Option<usize>,
     pub codec: Option<Codec>,
     pub mute_pc: Option<bool>,
+    pub fps: Option<u32>,
+    pub hdr: Option<bool>,
+    pub hdr_max_nits: Option<f32>,
+    pub hdr_min_nits: Option<f32>,
 }
 
 /// The current [`Settings`], shared by the server (writes) and the pipeline
@@ -155,8 +167,10 @@ impl Controls {
         (*settings, self.version.load(Ordering::Acquire))
     }
 
-    pub fn apply(&self, update: SettingsUpdate) {
+    /// Applies `update` and returns `true` if any setting value actually changed.
+    pub fn apply(&self, update: SettingsUpdate) -> bool {
         let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let before = *settings;
         let clean = |v: f32, max: f32| {
             if v.is_finite() {
                 v.clamp(0.0, max)
@@ -185,7 +199,27 @@ impl Controls {
         if let Some(mute_pc) = update.mute_pc {
             settings.mute_pc = mute_pc;
         }
-        self.version.fetch_add(1, Ordering::Release);
+        if let Some(fps) = update.fps {
+            settings.fps = fps;
+        }
+        settings.fps = settings.fps.clamp(15, 240);
+        if let Some(hdr) = update.hdr {
+            settings.hdr = hdr;
+        }
+        if let Some(v) = update.hdr_max_nits {
+            settings.hdr_max_nits = v;
+        }
+        if let Some(v) = update.hdr_min_nits {
+            settings.hdr_min_nits = v;
+        }
+        settings.hdr_max_nits = clean(settings.hdr_max_nits, 1000.0);
+        settings.hdr_min_nits = clean(settings.hdr_min_nits, 1000.0);
+        if *settings != before {
+            self.version.fetch_add(1, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -203,6 +237,10 @@ pub struct StreamInfo {
     /// Picture heights the capture allows.
     pub resolutions: Vec<usize>,
     pub settings: Settings,
+    /// True when the encoded video stream is 10-bit PQ BT.2020 HDR.
+    pub hdr: bool,
+    /// True when the PC desktop monitor is currently outputting HDR.
+    pub source_hdr: bool,
 }
 
 /// Encoder settings that do not change at run time.
@@ -312,6 +350,17 @@ struct Picture {
     image: Arc<GpuImage>,
     /// When its capture arrived.
     captured: Instant,
+    /// Monotonic frame id assigned by `ScaleStage`.
+    frame_id: u64,
+    /// True when this frame was queued for depth inference, so `Render` should
+    /// briefly wait for matching `Fields` instead of warping with stale depth.
+    depth_requested: bool,
+}
+
+/// Model-sized BGRA frame sent from `ScaleStage` to `DepthStage`.
+struct DepthInput {
+    frame_id: u64,
+    bgra: Vec<u8>,
 }
 
 enum StereoData {
@@ -325,10 +374,13 @@ enum StereoData {
 
 /// Stereo geometry for one depth map and what it was made with.
 struct Fields {
+    /// `Picture::frame_id` this depth/stereo map was computed from.
+    frame_id: u64,
     data: StereoData,
     meta: FrameMeta,
     /// Made for a settings change (the picture did not change): render it now
     /// rather than waiting for the next picture.
+    #[allow(dead_code)]
     settings_changed: bool,
 }
 
@@ -391,6 +443,7 @@ const SCENE_CUT: f32 = 40.0;
 /// changes with each one.
 #[derive(Default)]
 struct DepthSlot {
+    frame_id: u64,
     depth: Option<Arc<Vec<f32>>>,
     pico_stats: Option<PicoDepthStats>,
     serial: u64,
@@ -404,7 +457,7 @@ struct DepthStage {
     /// True when using Pico metric depth + 3D mesh stereo (`stereo` is empty).
     pico_stereo: bool,
     /// Model-sized BGRA frames, newest only (the sender drops when full).
-    inputs: mpsc::Receiver<Vec<u8>>,
+    inputs: mpsc::Receiver<DepthInput>,
     slot: Arc<(Mutex<DepthSlot>, Condvar)>,
 }
 
@@ -422,9 +475,19 @@ impl DepthStage {
                 return Ok(());
             }
             match self.inputs.recv_timeout(Duration::from_millis(100)) {
-                Ok(input) => {
+                Ok(DepthInput { frame_id, bgra: input }) => {
                     let started = Instant::now();
                     if is_scene_cut(&previous_input, &input) {
+                        let prev_g = mean_green(&previous_input);
+                        let curr_g = mean_green(&input);
+                        if curr_g < 2.0 && prev_g > 15.0 {
+                            tracing::warn!(
+                                frame_id,
+                                prev_luma = format!("{prev_g:.1}"),
+                                curr_luma = format!("{curr_g:.1}"),
+                                "detected sudden black capture frame"
+                            );
+                        }
                         normalizer.reset();
                         pico_converter.reset();
                         self.engine.reset_state()?;
@@ -445,6 +508,7 @@ impl DepthStage {
                     previous_input = input;
                     let (slot, changed) = &*self.slot;
                     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    slot.frame_id = frame_id;
                     slot.depth = Some(Arc::new(depth01));
                     slot.pico_stats = pico_stats;
                     slot.serial += 1;
@@ -486,6 +550,7 @@ impl FieldsStage {
     fn run(mut self) -> Result<()> {
         let stream = self.gpu.stream()?;
         let (mut seen, mut fields_version) = (0, None);
+        let mut depth_frame_id: u64 = 0;
         let mut depth: Option<Arc<Vec<f32>>> = None;
         let mut pico_stats: Option<PicoDepthStats> = None;
         let mut last_disp: Option<Arc<GpuDisparity>> = None;
@@ -506,6 +571,7 @@ impl FieldsStage {
                 let new = slot.serial != seen;
                 seen = slot.serial;
                 if new {
+                    depth_frame_id = slot.frame_id;
                     depth = slot.depth.clone();
                     pico_stats = slot.pico_stats;
                 }
@@ -539,7 +605,9 @@ impl FieldsStage {
                         last_disp.clone().expect("checked above")
                     };
                     let zero_plane = pico_stats
-                        .unwrap_or(PicoDepthStats { screen_plane: 0.85 })
+                        .unwrap_or(PicoDepthStats {
+                            screen_plane: PicoMetricConfig::default().screen_plane_norm(),
+                        })
                         .zero_plane(settings.convergence);
                     StereoData::Pico {
                         disparity,
@@ -555,6 +623,7 @@ impl FieldsStage {
                     )?)
                 };
                 let fields = Arc::new(Fields {
+                    frame_id: depth_frame_id,
                     data,
                     meta: FrameMeta {
                         divergence: settings.divergence,
@@ -612,14 +681,46 @@ impl Render {
                 return Ok(());
             }
             let (picture, fields) = {
-                let input = self.shared.input.lock().unwrap_or_else(|e| e.into_inner());
-                let (input, _) = self
+                let mut input = self.shared.input.lock().unwrap_or_else(|e| e.into_inner());
+                let (guard, _) = self
                     .shared
                     .changed
                     .wait_timeout_while(input, Duration::from_millis(100), |input| {
                         input.serial == seen
                     })
                     .unwrap_or_else(|e| e.into_inner());
+                input = guard;
+                // If this picture's own depth map is currently in flight, wait
+                // briefly (up to 16 ms from capture; TRT Pico depth takes ~9 ms)
+                // so RGB and depth stay strictly paired without stalling 60-120 fps.
+                const DEPTH_SYNC_BUDGET: Duration = Duration::from_millis(16);
+                loop {
+                    let needs_wait = match (&input.picture, &input.fields) {
+                        (Some(p), Some(f)) => p.depth_requested && f.frame_id < p.frame_id,
+                        _ => false,
+                    };
+                    if !needs_wait || stopping(&self.stop) {
+                        break;
+                    }
+                    let remaining = input
+                        .picture
+                        .as_ref()
+                        .map(|p| DEPTH_SYNC_BUDGET.saturating_sub(p.captured.elapsed()))
+                        .unwrap_or(Duration::ZERO);
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let cur_serial = input.serial;
+                    let (guard, timeout) = self
+                        .shared
+                        .changed
+                        .wait_timeout_while(input, remaining, |input| input.serial == cur_serial)
+                        .unwrap_or_else(|e| e.into_inner());
+                    input = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
                 seen = input.serial;
                 (input.picture.clone(), input.fields.clone())
             };
@@ -628,8 +729,8 @@ impl Render {
                     last.as_ref().is_some_and(|last| Arc::ptr_eq(last, now))
                 }
                 let new_picture = !same(&rendered_picture, &picture);
-                let new_settings = fields.settings_changed && !same(&rendered_fields, &fields);
-                if new_picture || new_settings || rendered_fields.is_none() {
+                let new_fields = !same(&rendered_fields, &fields);
+                if new_picture || new_fields {
                     let started = Instant::now();
                     let layout = self
                         .shared
@@ -704,10 +805,16 @@ impl Render {
                         continue;
                     }
                     let (width, height) = (layout.width, layout.height);
-                    if buffers
-                        .first()
-                        .is_some_and(|frame| (frame.width(), frame.height()) != (width, height))
-                    {
+                    let want_10bit = picture.image.is_hdr_pq();
+                    if want_10bit && matches!(fields.data, StereoData::Iw3(_)) {
+                        // Legacy iw3 warp only supports 8-bit NV12; skip transient HDR picture.
+                        rendered_picture = Some(picture);
+                        continue;
+                    }
+                    if buffers.first().is_some_and(|frame| {
+                        (frame.width(), frame.height(), frame.is_10bit())
+                            != (width, height, want_10bit)
+                    }) {
                         buffers.clear();
                     }
                     let free = match buffers
@@ -720,7 +827,12 @@ impl Render {
                                 buffers.len() < FRAME_BUFFERS,
                                 "all {FRAME_BUFFERS} frame buffers are in use"
                             );
-                            buffers.push(Arc::new(GpuFrame::new(&self.gpu, width, height)?));
+                            buffers.push(Arc::new(GpuFrame::new_with_format(
+                                &self.gpu,
+                                width,
+                                height,
+                                want_10bit,
+                            )?));
                             buffers.len() - 1
                         }
                     };
@@ -836,13 +948,12 @@ struct ScaleStage {
     stop: Arc<std::sync::atomic::AtomicBool>,
     gpu: Arc<Gpu>,
     latest: Arc<LatestFrame>,
+    controls: Arc<Controls>,
     shared: Arc<Shared>,
-    inputs: mpsc::SyncSender<Vec<u8>>,
+    inputs: mpsc::SyncSender<DepthInput>,
     model_size: (usize, usize),
     /// Least time between depth inputs.
     depth_interval: Duration,
-    /// The stream's frame interval: captures are sampled on this grid.
-    frame_interval: Duration,
 }
 
 #[derive(Default)]
@@ -865,17 +976,27 @@ impl ScaleStage {
         let mut pictures: Vec<Arc<GpuImage>> = Vec::new();
         let mut depth_image = GpuImage::new(&stream, self.model_size.0, self.model_size.1)?;
         let mut sequence = 0;
+        let mut next_frame_id: u64 = 0;
         let mut scaled_version = None;
         let mut last_capture: Option<Arc<CapturedFrame>> = None;
         let mut last_depth: Option<Instant> = None;
         let mut grid: Option<Grid> = None;
         let mut grid_start: Option<Instant> = None;
         let mut grid_reset = false;
+        let mut last_arrival_at: Option<Instant> = None;
+        let mut fast_source_streak: u32 = 0;
+        let mut last_fps = self.controls.get().0.fps.max(15);
         let mut stats = ScaleStats::default();
         let mut report = Instant::now();
         loop {
             if stopping(&self.stop) {
                 return Ok(());
+            }
+            let cur_fps = self.controls.get().0.fps.max(15);
+            let frame_interval = Duration::from_secs_f64(1.0 / cur_fps as f64);
+            if cur_fps != last_fps {
+                last_fps = cur_fps;
+                grid = None;
             }
             if report.elapsed() >= Duration::from_secs(5) {
                 tracing::info!(
@@ -889,34 +1010,53 @@ impl ScaleStage {
                 stats = ScaleStats::default();
                 report = Instant::now();
             }
-            // Frame pacing as Sunshine's: while the screen changes faster
-            // than the stream, take the newest capture on a fixed grid of
-            // frame intervals (a steady cadence however fast the monitor
-            // refreshes); once there is nothing new at a tick, or a tick was
-            // missed, wait for the next capture and start a new grid at it.
+            // Frame pacing:
+            // - When the capture backend ALREADY paces itself to `target_fps` (e.g. DRM/KMS),
+            //   forward every frame immediately on arrival instead of running a second competing
+            //   sleep loop (which causes beat-frequency drops and frame-time jitter).
+            // - Only engage the `Grid` rate-limiter when captures arrive noticeably faster than
+            //   `target_fps` (e.g. 240 Hz WGC capture streaming at 90 fps).
             let arrived = match grid.as_mut() {
                 Some(grid) => {
-                    let tick = grid.tick(self.frame_interval);
+                    let tick = grid.tick(frame_interval);
                     if let Some(wait) = tick.checked_duration_since(Instant::now()) {
-                        std::thread::sleep(wait);
+                        const SPIN_MARGIN: Duration = Duration::from_micros(1_500);
+                        if wait > SPIN_MARGIN {
+                            std::thread::sleep(wait - SPIN_MARGIN);
+                        }
+                        while Instant::now() < tick {
+                            std::hint::spin_loop();
+                        }
                     }
                     let frame = self.latest.wait_newer_than(sequence, Duration::ZERO);
                     if let Some(frame) = &frame {
-                        grid.advance(frame, tick, self.frame_interval);
+                        grid.advance(frame, tick, frame_interval);
                     }
-                    let missed = grid.tick(self.frame_interval) <= Instant::now();
+                    let missed = grid.tick(frame_interval) <= Instant::now();
                     if frame.is_none() || missed {
                         grid_reset = true;
+                        fast_source_streak = 0;
                     }
                     frame
                 }
                 None => {
-                    // Wake now and then to see a new target size.
+                    // Wake immediately when a new capture arrives (or every 20 ms to check size changes).
                     let frame = self
                         .latest
                         .wait_newer_than(sequence, Duration::from_millis(20));
                     if let Some(frame) = &frame {
-                        grid_start = Some(frame.at);
+                        if let Some(prev_at) = last_arrival_at {
+                            let dt = frame.at.saturating_duration_since(prev_at);
+                            if dt < frame_interval.mul_f64(0.82) {
+                                fast_source_streak = fast_source_streak.saturating_add(1);
+                                if fast_source_streak >= 4 {
+                                    grid_start = Some(frame.at);
+                                }
+                            } else {
+                                fast_source_streak = 0;
+                            }
+                        }
+                        last_arrival_at = Some(frame.at);
                     }
                     frame
                 }
@@ -970,23 +1110,35 @@ impl ScaleStage {
                     }
                 };
                 let target = Arc::get_mut(&mut pictures[free]).expect("held only here");
+                target.set_hdr_pq(capture.is_hdr_pq());
                 self.gpu.resize(&stream, capture, target)?;
                 pictures[free].clone()
             };
             stats.color += started.elapsed();
             stats.captured += u64::from(is_new);
+            let frame_id = if is_new {
+                next_frame_id += 1;
+                next_frame_id
+            } else {
+                next_frame_id
+            };
             let depth_due =
                 last_depth.is_none_or(|last| last.elapsed() + DEPTH_SLACK >= self.depth_interval);
+            let mut depth_requested = false;
             if is_new && depth_due {
                 let started = Instant::now();
                 self.gpu.resize(&stream, capture, &mut depth_image)?;
                 let mut input = vec![0u8; self.model_size.0 * self.model_size.1 * 4];
                 depth_image.download(&stream, &mut input)?;
                 stats.input += started.elapsed();
-                match self.inputs.try_send(input) {
+                match self.inputs.try_send(DepthInput {
+                    frame_id,
+                    bgra: input,
+                }) {
                     Ok(()) => {
                         last_depth = Some(started);
                         stats.depth_inputs += 1;
+                        depth_requested = true;
                     }
                     // Tried again with the next capture.
                     Err(mpsc::TrySendError::Full(_)) => stats.depth_busy += 1,
@@ -996,6 +1148,8 @@ impl ScaleStage {
             let picture = Arc::new(Picture {
                 image,
                 captured: frame.at,
+                frame_id,
+                depth_requested,
             });
             self.shared.update(|input| input.picture = Some(picture));
         }
@@ -1010,7 +1164,11 @@ fn per(total: Duration, runs: u64) -> f64 {
 struct Active {
     resolution: usize,
     codec: Codec,
+    fps: u32,
+    hdr: bool,
+    source_hdr: bool,
     layout: Layout,
+    info: StreamInfo,
     encoder: Encoder,
 }
 
@@ -1057,12 +1215,21 @@ impl Pipeline {
         } = self;
         let model_size = (engine.width(), engine.height());
         let shared = Arc::new(Shared::default());
-        let (inputs, inputs_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (inputs, inputs_rx) = mpsc::sync_channel::<DepthInput>(1);
         let depth_slot = Arc::new((Mutex::new(DepthSlot::default()), Condvar::new()));
+        let pico_stereo = stereo.is_empty();
+        let allow_hdr_stream = pico_stereo && matches!(output, Output::Stream { .. });
+        {
+            let (s, _) = controls.get();
+            latest.set_target_fps(s.fps);
+            latest.set_want_hdr(s.hdr && allow_hdr_stream);
+            latest.set_hdr_calibration(s.hdr_min_nits, s.hdr_max_nits);
+        }
         let scale_stage = ScaleStage {
             stop: stop.clone(),
             gpu: gpu.clone(),
-            latest,
+            latest: latest.clone(),
+            controls: controls.clone(),
             shared: shared.clone(),
             inputs,
             model_size,
@@ -1071,9 +1238,7 @@ impl Pipeline {
             } else {
                 Duration::ZERO
             },
-            frame_interval: Duration::from_secs_f64(1.0 / fps as f64),
         };
-        let pico_stereo = stereo.is_empty();
         let depth_stage = DepthStage {
             stop: stop.clone(),
             engine,
@@ -1114,6 +1279,7 @@ impl Pipeline {
                 .name("render".into())
                 .spawn(move || render.run())?,
         ];
+        let _ = fps;
         let result = match output {
             Output::Stream {
                 encoder,
@@ -1127,9 +1293,19 @@ impl Pipeline {
                     chunks,
                     stream,
                 };
-                stream_frames(&context, &controls, &shared, &stop, &workers, fps)
+                stream_frames(
+                    &context,
+                    &controls,
+                    &latest,
+                    allow_hdr_stream,
+                    &shared,
+                    &stop,
+                    &workers,
+                )
             }
-            Output::Eyes(_) => follow_layout(capture_size, &controls, &shared, &stop, &workers),
+            Output::Eyes(_) => {
+                follow_layout(capture_size, &controls, &latest, &shared, &stop, &workers)
+            }
         };
         // Every thread sees the flag within a frame or two; a failed one has
         // stopped already.
@@ -1155,6 +1331,7 @@ impl Pipeline {
 fn follow_layout(
     capture_size: (usize, usize),
     controls: &Controls,
+    latest: &LatestFrame,
     shared: &Shared,
     stop: &std::sync::atomic::AtomicBool,
     workers: &[JoinHandle<Result<()>>],
@@ -1165,6 +1342,10 @@ fn follow_layout(
             anyhow::bail!("a pipeline thread stopped");
         }
         let (settings, _) = controls.get();
+        latest.set_target_fps(settings.fps);
+        // Eyes output (PCVR RGBA8) uses calibrated SDR tone-mapping in capture.
+        latest.set_want_hdr(false);
+        latest.set_hdr_calibration(settings.hdr_min_nits, settings.hdr_max_nits);
         if resolution != Some(settings.resolution) {
             resolution = Some(settings.resolution);
             let mut target = shared.target.lock().unwrap_or_else(|e| e.into_inner());
@@ -1181,17 +1362,17 @@ fn follow_layout(
 fn stream_frames(
     context: &StreamContext,
     controls: &Controls,
+    latest: &LatestFrame,
+    allow_hdr_stream: bool,
     shared: &Shared,
     stop: &std::sync::atomic::AtomicBool,
     workers: &[JoinHandle<Result<()>>],
-    fps: u32,
 ) -> Result<()> {
     let mut active: Option<Active> = None;
     let mut generation = 0;
     // The last rendered frame looked at, and the one being streamed.
     let mut seen: Option<Arc<Rendered>> = None;
     let mut current: Option<Arc<Rendered>> = None;
-    let repeat_after = Duration::from_secs_f64(1.5 / fps as f64);
     let mut last_send = Instant::now();
     let mut stats = Stats::default();
     let mut report = Instant::now();
@@ -1203,23 +1384,37 @@ fn stream_frames(
             anyhow::bail!("a pipeline thread stopped");
         }
         let (settings, _) = controls.get();
-        let stale = active
-            .as_ref()
-            .is_none_or(|a| (a.resolution, a.codec) != (settings.resolution, settings.codec));
+        latest.set_target_fps(settings.fps);
+        latest.set_want_hdr(settings.hdr && allow_hdr_stream);
+        latest.set_hdr_calibration(settings.hdr_min_nits, settings.hdr_max_nits);
+        let source_hdr = latest.source_hdr();
+        let want_hdr = settings.hdr && source_hdr && allow_hdr_stream;
+        let stale = active.as_ref().is_none_or(|a| {
+            (a.resolution, a.codec, a.fps, a.hdr)
+                != (settings.resolution, settings.codec, settings.fps, want_hdr)
+        });
         if stale {
             // The old NVENC session closes before the new one opens.
             drop(active.take());
             generation += 1;
-            let started = context.start(generation, settings)?;
+            let started = context.start(generation, settings, want_hdr, source_hdr)?;
             let mut target = shared.target.lock().unwrap_or_else(|e| e.into_inner());
             target.layout = Some(started.layout);
             target.version += 1;
             drop(target);
             active = Some(started);
             current = None;
+        } else if let Some(a) = active.as_mut() {
+            if a.source_hdr != source_hdr {
+                a.source_hdr = source_hdr;
+                a.info.source_hdr = source_hdr;
+                a.info.settings = settings;
+                context.stream.send_replace(Some(Arc::new(a.info.clone())));
+            }
         }
         let active_stream = active.as_mut().expect("started above");
         let layout = active_stream.layout;
+        let repeat_after = Duration::from_secs_f64(2.5 / active_stream.fps.max(15) as f64);
 
         // Wait for a new rendered frame, at most until a repeat is due.
         let deadline = last_send + repeat_after;
@@ -1235,10 +1430,11 @@ fn stream_frames(
         let mut fresh = false;
         if !same_frame(&newest, &seen) {
             seen = newest.clone();
-            // Frames rendered for an earlier layout are dropped.
-            if let Some(rendered) =
-                newest.filter(|r| (r.width, r.height) == (layout.width, layout.height))
-            {
+            // Frames rendered for an earlier layout or SDR/HDR format are dropped.
+            if let Some(rendered) = newest.filter(|r| {
+                (r.width, r.height, r.frame.is_10bit())
+                    == (layout.width, layout.height, active_stream.hdr)
+            }) {
                 current = Some(rendered);
                 fresh = true;
             }
@@ -1309,18 +1505,26 @@ fn same_frame<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
 
 impl StreamContext {
     /// An encoder for `settings`; publishes the new [`StreamInfo`].
-    fn start(&self, generation: u64, settings: Settings) -> Result<Active> {
+    fn start(
+        &self,
+        generation: u64,
+        settings: Settings,
+        hdr: bool,
+        source_hdr: bool,
+    ) -> Result<Active> {
         let layout = Layout::new(self.capture_size, settings.resolution);
+        let fps = settings.fps.clamp(15, 240);
         let config = EncoderConfig {
             codec: settings.codec,
             width: layout.width,
             height: layout.height,
-            fps: self.defaults.fps,
+            fps,
             bitrate_mbps: self
                 .defaults
                 .bitrate_mbps
                 .unwrap_or_else(|| default_bitrate(layout.left.height, settings.codec)),
             preset: self.defaults.preset,
+            hdr,
         };
         let encoder = Encoder::start(&config, generation, self.chunks.clone(), self.cuda.clone())?;
         let mut resolutions: Vec<usize> = RESOLUTIONS
@@ -1340,24 +1544,41 @@ impl StreamContext {
             layout,
             resolutions,
             settings,
+            hdr,
+            source_hdr,
         };
         tracing::info!(
             generation,
             codec = settings.codec.label(),
             codec_string = %info.codec_string,
+            fps = config.fps,
+            hdr,
+            source_hdr,
             eye_width = layout.left.width,
             eye_height = layout.left.height,
             bitrate_mbps = config.bitrate_mbps,
             "stream configured (left eye top, right eye bottom)"
         );
-        self.stream.send_replace(Some(Arc::new(info)));
+        self.stream.send_replace(Some(Arc::new(info.clone())));
         Ok(Active {
             resolution: settings.resolution,
             codec: settings.codec,
+            fps,
+            hdr,
+            source_hdr,
             layout,
+            info,
             encoder,
         })
     }
+}
+
+fn mean_green(bgra: &[u8]) -> f32 {
+    if bgra.len() < 4 {
+        return 0.0;
+    }
+    let sum: u64 = bgra.chunks_exact(4).map(|px| px[1] as u64).sum();
+    sum as f32 / (bgra.len() / 4) as f32
 }
 
 /// Whether `current` (BGRA) differs from `previous` enough to be a new scene;
@@ -1414,6 +1635,10 @@ mod tests {
             resolution: 1440,
             codec: Codec::Hevc,
             mute_pc: true,
+            fps: 60,
+            hdr: true,
+            hdr_max_nits: 1000.0,
+            hdr_min_nits: 0.0,
         });
         let (_, first) = controls.get();
         controls.apply(SettingsUpdate {
@@ -1422,6 +1647,10 @@ mod tests {
             resolution: Some(2000),
             codec: Some(Codec::Av1),
             mute_pc: Some(false),
+            fps: Some(120),
+            hdr: Some(false),
+            hdr_max_nits: Some(800.0),
+            hdr_min_nits: Some(20.0),
         });
         let (settings, second) = controls.get();
         assert_eq!(settings.divergence, MAX_DIVERGENCE);
@@ -1429,6 +1658,10 @@ mod tests {
         assert_eq!(settings.resolution, 2160);
         assert_eq!(settings.codec, Codec::Av1);
         assert!(!settings.mute_pc);
+        assert_eq!(settings.fps, 120);
+        assert!(!settings.hdr);
+        assert_eq!(settings.hdr_max_nits, 800.0);
+        assert_eq!(settings.hdr_min_nits, 20.0);
         assert_ne!(first, second);
         let update: SettingsUpdate = serde_json::from_str(r#"{"codec":"hevc"}"#).unwrap();
         controls.apply(update);

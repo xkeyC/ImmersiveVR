@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use cudarc::driver::{sys, CudaStream, DevicePtrMut};
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
@@ -29,16 +29,72 @@ pub struct CapturedFrame {
     pub at: Instant,
 }
 
-/// The newest captured frame, shared between the capture callback and the
-/// pipeline.
-#[derive(Default)]
+/// The newest captured frame + live capture controls (FPS, HDR mode & calibration),
+/// shared between the capture thread and the pipeline.
 pub struct LatestFrame {
     frame: Mutex<Option<Arc<CapturedFrame>>>,
     sequence: AtomicU64,
     arrived: Condvar,
+    target_fps: AtomicU32,
+    want_hdr: AtomicBool,
+    source_hdr: AtomicBool,
+    hdr_min_nits: AtomicU32,
+    hdr_max_nits: AtomicU32,
+}
+
+impl Default for LatestFrame {
+    fn default() -> Self {
+        Self {
+            frame: Mutex::new(None),
+            sequence: AtomicU64::new(0),
+            arrived: Condvar::new(),
+            target_fps: AtomicU32::new(60),
+            want_hdr: AtomicBool::new(true),
+            source_hdr: AtomicBool::new(false),
+            hdr_min_nits: AtomicU32::new(0.0f32.to_bits()),
+            hdr_max_nits: AtomicU32::new(400.0f32.to_bits()),
+        }
+    }
 }
 
 impl LatestFrame {
+    pub fn set_target_fps(&self, fps: u32) {
+        self.target_fps.store(fps.clamp(15, 240), Ordering::Release);
+    }
+
+    pub fn target_fps(&self) -> u32 {
+        self.target_fps.load(Ordering::Acquire).clamp(15, 240)
+    }
+
+    pub fn set_want_hdr(&self, hdr: bool) {
+        self.want_hdr.store(hdr, Ordering::Release);
+    }
+
+    pub fn want_hdr(&self) -> bool {
+        self.want_hdr.load(Ordering::Acquire)
+    }
+
+    pub fn set_source_hdr(&self, is_hdr: bool) {
+        self.source_hdr.store(is_hdr, Ordering::Release);
+    }
+
+    pub fn source_hdr(&self) -> bool {
+        self.source_hdr.load(Ordering::Acquire)
+    }
+
+    pub fn set_hdr_calibration(&self, min_nits: f32, max_nits: f32) {
+        self.hdr_min_nits
+            .store(min_nits.clamp(0.0, 1000.0).to_bits(), Ordering::Release);
+        self.hdr_max_nits
+            .store(max_nits.clamp(0.0, 1000.0).to_bits(), Ordering::Release);
+    }
+
+    pub fn hdr_calibration(&self) -> (f32, f32) {
+        let min_n = f32::from_bits(self.hdr_min_nits.load(Ordering::Acquire)).clamp(0.0, 1000.0);
+        let max_n = f32::from_bits(self.hdr_max_nits.load(Ordering::Acquire)).clamp(0.0, 1000.0);
+        (min_n, max_n)
+    }
+
     pub(crate) fn store(&self, image: Arc<GpuImage>, at: Instant) {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(CapturedFrame {
