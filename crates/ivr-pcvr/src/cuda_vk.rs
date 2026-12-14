@@ -324,10 +324,15 @@ fn try_create_external(
     })
     .context("vkGetMemoryFdKHR")?;
 
-    let mut desc: sys::CUDA_EXTERNAL_MEMORY_HANDLE_DESC = unsafe { std::mem::zeroed() };
-    desc.type_ = sys::CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
-    desc.handle.fd = fd;
-    desc.size = req.size;
+    let mut desc_uninit = std::mem::MaybeUninit::<sys::CUDA_EXTERNAL_MEMORY_HANDLE_DESC>::zeroed();
+    let desc = unsafe {
+        let p = desc_uninit.as_mut_ptr();
+        std::ptr::addr_of_mut!((*p).type_)
+            .write(sys::CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD);
+        std::ptr::addr_of_mut!((*p).handle.fd).write(fd);
+        std::ptr::addr_of_mut!((*p).size).write(req.size);
+        desc_uninit.assume_init()
+    };
 
     let mut ext_mem: sys::CUexternalMemory = std::ptr::null_mut();
     let import_res = unsafe { sys::cuImportExternalMemory(&mut ext_mem, &desc) };
@@ -404,10 +409,15 @@ fn try_create_external(
     })
     .context("vkGetMemoryWin32HandleKHR")?;
 
-    let mut desc: sys::CUDA_EXTERNAL_MEMORY_HANDLE_DESC = unsafe { std::mem::zeroed() };
-    desc.type_ = sys::CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32;
-    desc.handle.win32.handle = handle as *mut std::ffi::c_void;
-    desc.size = req.size;
+    let mut desc_uninit = std::mem::MaybeUninit::<sys::CUDA_EXTERNAL_MEMORY_HANDLE_DESC>::zeroed();
+    let desc = unsafe {
+        let p = desc_uninit.as_mut_ptr();
+        std::ptr::addr_of_mut!((*p).type_)
+            .write(sys::CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32);
+        std::ptr::addr_of_mut!((*p).handle.win32.handle).write(handle as *mut std::ffi::c_void);
+        std::ptr::addr_of_mut!((*p).size).write(req.size);
+        desc_uninit.assume_init()
+    };
 
     let mut ext_mem: sys::CUexternalMemory = std::ptr::null_mut();
     let import_res = unsafe { sys::cuImportExternalMemory(&mut ext_mem, &desc) };

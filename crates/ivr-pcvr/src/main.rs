@@ -420,8 +420,8 @@ impl FrameSource for LocalPipelineSource {
                         self.counted_since = Instant::now();
                     }
                     let xfer = match &self.transfer {
-                        Some(t) if t.is_zero_copy() => "CUDA↔VK Zero-Copy",
-                        Some(_) => "CUDA→VK Staging",
+                        Some(t) if t.is_zero_copy() => "CUDA-VK Zero-Copy",
+                        Some(_) => "CUDA-VK Staging",
                         None => "",
                     };
                     FrameInfo {
@@ -432,7 +432,7 @@ impl FrameSource for LocalPipelineSource {
                         status: PanelStatus {
                             problem: None,
                             summary: format!(
-                                "{width}×{height} · {:.0} fps · PCVR 直通",
+                                "{width}x{height} · {:.0} fps · PCVR Direct",
                                 self.pictures_fps
                             ),
                             diagnostics: xfer.into(),

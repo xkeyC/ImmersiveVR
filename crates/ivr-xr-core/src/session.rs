@@ -984,9 +984,13 @@ where
         .initial_settings
         .unwrap_or_else(|| XrSettings::load(&config.settings_path));
     settings.clamp_all();
-    // On runtimes without cylinder layers (e.g. SteamVR, VDXR), default to curved mesh projection
-    // unless the screen is flat, so curvature works everywhere.
-    let supports_layers = has_cylinder;
+    // SteamVR composites Quad/Cylinder layers as overlays ON TOP of Projection layers regardless
+    // of xrEndFrame submission order, which would hide projection-rendered controller laser rays
+    // behind the UI panel and screen. Use single-pass Projection Mesh on SteamVR (where the
+    // recommended projection resolution is already 4K-5.6K per eye) so screen -> panel -> rays
+    // always render in strict back-to-front order.
+    let is_steamvr = runtime_name.to_ascii_lowercase().contains("steamvr");
+    let supports_layers = has_cylinder && !is_steamvr;
     if !supports_layers {
         settings.use_layers = false;
     }
@@ -1015,6 +1019,7 @@ where
         is_remote_stream: config.is_remote_stream,
         supports_passthrough,
         supports_layers,
+        supports_hdr_output: config.is_remote_stream,
     };
 
     let initial_ip = settings

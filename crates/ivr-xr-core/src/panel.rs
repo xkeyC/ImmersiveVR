@@ -42,6 +42,9 @@ pub struct PanelCapabilities {
     pub supports_passthrough: bool,
     /// True when cylinder/quad compositor layers are supported.
     pub supports_layers: bool,
+    /// True when the active client/runtime path supports 10-bit PQ HDR output
+    /// (true for standalone Android OpenXR APK streaming; false for SDR PCVR / SteamVR).
+    pub supports_hdr_output: bool,
 }
 
 /// Dynamic status strings displayed in the panel header.
@@ -551,125 +554,155 @@ impl Panel {
             y += row;
         }
 
-        // HDR toggle + PC HDR status row
-        self.fonts.draw_text(
-            &mut self.rgba,
-            PANEL_WIDTH,
-            PANEL_HEIGHT,
-            t("HDR 模式", "HDR Mode"),
-            48.0,
-            y + 28.0,
-            30.0,
-            TEXT,
-            TextAlign::Left,
-        );
-        let hdr_label = if settings.hdr {
-            if status.hdr_active {
-                t("HDR：开（10-bit PQ）", "HDR: On (10-bit PQ)")
-            } else if status.source_hdr {
-                t("HDR：开（自动）", "HDR: On (Auto)")
-            } else {
-                t("HDR：自动（桌面SDR）", "HDR: Auto (PC SDR)")
-            }
-        } else {
-            t("HDR：关（SDR映射）", "HDR: Off (SDR Map)")
-        };
-        self.draw_button(
-            hdr_label,
-            380.0,
-            y,
-            390.0,
-            56.0,
-            "toggle_hdr",
-            PanelAction::ToggleHdr,
-            settings.hdr,
-        );
-        let src_badge = if status.source_hdr {
-            t("PC 处于 HDR 模式", "PC HDR Active")
-        } else {
-            t("PC 当前为 SDR", "PC SDR")
-        };
-        self.fonts.draw_text(
-            &mut self.rgba,
-            PANEL_WIDTH,
-            PANEL_HEIGHT,
-            src_badge,
-            795.0,
-            y + 28.0,
-            26.0,
-            if status.source_hdr { WHITE } else { DIM },
-            TextAlign::Left,
-        );
-        y += 66.0;
-
-        // HDR Max / Min Nits calibration sliders (0..1000) — only shown when HDR mode is enabled;
-        // manual SDR mapping mode uses a fixed algorithm anchored to desktop SDR white.
-        if settings.hdr {
+        // HDR toggle + PC HDR status row (only interactive when the client supports HDR output;
+        // on SDR-only PCVR/SteamVR runtimes, show a clear status badge instead of inert sliders).
+        if caps.supports_hdr_output {
             self.fonts.draw_text(
                 &mut self.rgba,
                 PANEL_WIDTH,
                 PANEL_HEIGHT,
-                t("HDR 最高亮度", "HDR Max Nits"),
+                t("HDR 模式", "HDR Mode"),
+                48.0,
+                y + 28.0,
+                30.0,
+                TEXT,
+                TextAlign::Left,
+            );
+            let hdr_label = if settings.hdr {
+                if status.hdr_active {
+                    t("HDR：开（10-bit PQ）", "HDR: On (10-bit PQ)")
+                } else if status.source_hdr {
+                    t("HDR：开（自动）", "HDR: On (Auto)")
+                } else {
+                    t("HDR：自动（桌面SDR）", "HDR: Auto (PC SDR)")
+                }
+            } else {
+                t("HDR：关（SDR映射）", "HDR: Off (SDR Map)")
+            };
+            self.draw_button(
+                hdr_label,
+                380.0,
+                y,
+                390.0,
+                56.0,
+                "toggle_hdr",
+                PanelAction::ToggleHdr,
+                settings.hdr,
+            );
+            let src_badge = if status.source_hdr {
+                t("PC 处于 HDR 模式", "PC HDR Active")
+            } else {
+                t("PC 当前为 SDR", "PC SDR")
+            };
+            self.fonts.draw_text(
+                &mut self.rgba,
+                PANEL_WIDTH,
+                PANEL_HEIGHT,
+                src_badge,
+                795.0,
+                y + 28.0,
+                26.0,
+                if status.source_hdr { WHITE } else { DIM },
+                TextAlign::Left,
+            );
+            y += 66.0;
+
+            // HDR Max / Min Nits calibration sliders (0..1000) — only shown when HDR mode is enabled;
+            // manual SDR mapping mode uses a fixed algorithm anchored to desktop SDR white.
+            if settings.hdr {
+                self.fonts.draw_text(
+                    &mut self.rgba,
+                    PANEL_WIDTH,
+                    PANEL_HEIGHT,
+                    t("HDR 最高亮度", "HDR Max Nits"),
+                    48.0,
+                    y + 24.0,
+                    29.0,
+                    TEXT,
+                    TextAlign::Left,
+                );
+                self.draw_slider(
+                    "slide:hdr_max",
+                    SliderKind::HdrMax,
+                    380.0,
+                    y + 10.0,
+                    520.0,
+                    30.0,
+                    settings.hdr_max_nits / 1000.0,
+                );
+                self.fonts.draw_text(
+                    &mut self.rgba,
+                    PANEL_WIDTH,
+                    PANEL_HEIGHT,
+                    &format!("{:.0} nit", settings.hdr_max_nits),
+                    1025.0,
+                    y + 24.0,
+                    29.0,
+                    WHITE,
+                    TextAlign::Center,
+                );
+                y += 58.0;
+
+                self.fonts.draw_text(
+                    &mut self.rgba,
+                    PANEL_WIDTH,
+                    PANEL_HEIGHT,
+                    t("HDR 最低亮度", "HDR Min Nits"),
+                    48.0,
+                    y + 24.0,
+                    29.0,
+                    TEXT,
+                    TextAlign::Left,
+                );
+                self.draw_slider(
+                    "slide:hdr_min",
+                    SliderKind::HdrMin,
+                    380.0,
+                    y + 10.0,
+                    520.0,
+                    30.0,
+                    settings.hdr_min_nits / 1000.0,
+                );
+                self.fonts.draw_text(
+                    &mut self.rgba,
+                    PANEL_WIDTH,
+                    PANEL_HEIGHT,
+                    &format!("{:.0} nit", settings.hdr_min_nits),
+                    1025.0,
+                    y + 24.0,
+                    29.0,
+                    WHITE,
+                    TextAlign::Center,
+                );
+                y += 62.0;
+            }
+        } else if status.source_hdr {
+            self.fonts.draw_text(
+                &mut self.rgba,
+                PANEL_WIDTH,
+                PANEL_HEIGHT,
+                t("HDR 映射", "HDR Tone Map"),
                 48.0,
                 y + 24.0,
                 29.0,
                 TEXT,
                 TextAlign::Left,
             );
-            self.draw_slider(
-                "slide:hdr_max",
-                SliderKind::HdrMax,
-                380.0,
-                y + 10.0,
-                520.0,
-                30.0,
-                settings.hdr_max_nits / 1000.0,
-            );
             self.fonts.draw_text(
                 &mut self.rgba,
                 PANEL_WIDTH,
                 PANEL_HEIGHT,
-                &format!("{:.0} nit", settings.hdr_max_nits),
-                1025.0,
+                t(
+                    "PC HDR -> SDR 映射（当前 PCVR 运行时不支持 HDR 输出）",
+                    "PC HDR -> SDR map (PCVR runtime is SDR-only)",
+                ),
+                380.0,
                 y + 24.0,
-                29.0,
-                WHITE,
-                TextAlign::Center,
+                25.0,
+                DIM,
+                TextAlign::Left,
             );
             y += 58.0;
-
-            self.fonts.draw_text(
-                &mut self.rgba,
-                PANEL_WIDTH,
-                PANEL_HEIGHT,
-                t("HDR 最低亮度", "HDR Min Nits"),
-                48.0,
-                y + 24.0,
-                29.0,
-                TEXT,
-                TextAlign::Left,
-            );
-            self.draw_slider(
-                "slide:hdr_min",
-                SliderKind::HdrMin,
-                380.0,
-                y + 10.0,
-                520.0,
-                30.0,
-                settings.hdr_min_nits / 1000.0,
-            );
-            self.fonts.draw_text(
-                &mut self.rgba,
-                PANEL_WIDTH,
-                PANEL_HEIGHT,
-                &format!("{:.0} nit", settings.hdr_min_nits),
-                1025.0,
-                y + 24.0,
-                29.0,
-                WHITE,
-                TextAlign::Center,
-            );
-            y += 62.0;
         }
 
         // Steppers
@@ -1360,6 +1393,7 @@ mod tests {
             is_remote_stream: true,
             supports_passthrough: true,
             supports_layers: true,
+            supports_hdr_output: true,
         };
         let status = PanelStatus::default();
         panel.redraw(&settings, &caps, &status);

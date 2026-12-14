@@ -1604,29 +1604,41 @@ pub(crate) fn start_kms(
     gpu: Arc<Gpu>,
 ) -> Result<Capture> {
     latest.set_target_fps(initial_fps);
-    let (mut source, card_path, connector_name, width_u32, height_u32) =
-        open_kms_source(monitor_name)?;
-    let (width, height) = (width_u32 as usize, height_u32 as usize);
-    let sdr_white_nits = detect_sdr_white_nits(&connector_name);
-
-    tracing::info!(
-        monitor = %connector_name,
-        card = %card_path,
-        width,
-        height,
-        fps = initial_fps,
-        sdr_white_nits,
-        backend = "drm-kms(egl-cuda)",
-        "capturing Linux desktop via zero-copy DRM/KMS"
-    );
+    let monitor_owned = monitor_name.to_string();
 
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(usize, usize)>>(1);
 
+    // Spawn the KMS helper (`ivr-kms-fd`) INSIDE the long-lived `kms-capture` thread!
+    // Linux's `PR_SET_PDEATHSIG` fires when the *spawning thread* exits, not the process:
+    // spawning from a short-lived init thread (such as `ivr-pcvr-init`) would immediately
+    // SIGTERM `ivr-kms-fd` as soon as initialization returns.
     let thread = std::thread::Builder::new()
         .name("kms-capture".into())
         .spawn(move || -> Result<()> {
+            let (mut source, card_path, connector_name, width_u32, height_u32) =
+                match open_kms_source(&monitor_owned) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(anyhow!("{err:#}")));
+                        return Err(err);
+                    }
+                };
+            let (width, height) = (width_u32 as usize, height_u32 as usize);
+            let sdr_white_nits = detect_sdr_white_nits(&connector_name);
+
+            tracing::info!(
+                monitor = %connector_name,
+                card = %card_path,
+                width,
+                height,
+                fps = initial_fps,
+                sdr_white_nits,
+                backend = "drm-kms(egl-cuda)",
+                "capturing Linux desktop via zero-copy DRM/KMS"
+            );
+
             let mut blitter = match EglCudaBlitter::new(&card_path, width, height, &gpu) {
                 Ok(b) => b,
                 Err(err) => {
@@ -1641,7 +1653,7 @@ pub(crate) fn start_kms(
                     return Err(err);
                 }
             };
-            let _ = ready_tx.send(Ok(()));
+            let _ = ready_tx.send(Ok((width, height)));
 
             let mut dropped = 0u64;
             let mut captured = 0u64;
@@ -1742,7 +1754,7 @@ pub(crate) fn start_kms(
         .context("spawning KMS capture thread")?;
 
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(Capture {
+        Ok(Ok((width, height))) => Ok(Capture {
             size: (width, height),
             stop,
             on_stop: None,

@@ -20,38 +20,74 @@ impl FontSet {
     /// Load CJK and Latin fonts from standard system locations (Linux, Windows, Android).
     pub fn load_system() -> Self {
         let mut fonts = Vec::new();
-        for path in candidate_font_paths() {
-            if !path.is_file() {
+        let mut seen = std::collections::HashSet::<(PathBuf, u32)>::new();
+        let mut have_latin = false;
+        let mut have_cjk = false;
+
+        for (path, index) in candidate_font_paths() {
+            if !path.is_file() || !seen.insert((path.clone(), index)) {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(&path) {
-                if let Ok(font) = FontVec::try_from_vec_and_index(bytes, 0) {
-                    tracing::info!(font = %path.display(), "loaded UI font");
-                    fonts.push(font);
-                    // Once we have a CJK-capable font (contains '中'), we're set.
-                    if fonts.last().is_some_and(|f| f.glyph_id('中').0 != 0) {
-                        break;
-                    }
-                    if fonts.len() >= 2 {
-                        break;
-                    }
-                }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(font) = FontVec::try_from_vec_and_index(bytes, index) else {
+                continue;
+            };
+            let latin_ok = can_outline(&font, 'A');
+            let cjk_ok = can_outline(&font, '中');
+            if !latin_ok && !cjk_ok {
+                tracing::debug!(
+                    font = %path.display(),
+                    index,
+                    "skipping font (cannot outline Latin or CJK glyphs in ab_glyph)"
+                );
+                continue;
+            }
+            // Keep at most one Latin-only primary font, plus keep searching until we find
+            // a rasterizable CJK font (e.g. skipping CFF2 variable fonts ab_glyph can't outline).
+            let useful = (!have_latin && latin_ok) || (!have_cjk && cjk_ok);
+            if !useful {
+                continue;
+            }
+            tracing::info!(
+                font = %path.display(),
+                index,
+                latin = latin_ok,
+                cjk = cjk_ok,
+                "loaded UI font"
+            );
+            have_latin |= latin_ok;
+            have_cjk |= cjk_ok;
+            fonts.push(font);
+            if have_latin && have_cjk {
+                break;
             }
         }
         if fonts.is_empty() {
             tracing::warn!("no system font found; using built-in ASCII fallback font");
+        } else if !have_cjk {
+            tracing::warn!("no rasterizable CJK system font found; UI will fall back to English");
         }
         Self { fonts }
     }
 
     pub fn has_cjk(&self) -> bool {
-        self.fonts.iter().any(|f| f.glyph_id('中').0 != 0)
+        self.fonts.iter().any(|f| can_outline(f, '中'))
     }
 
     fn pick_font(&self, ch: char) -> Option<&FontVec> {
+        if ch.is_whitespace() {
+            return self
+                .fonts
+                .iter()
+                .find(|f| f.glyph_id(ch).0 != 0)
+                .or_else(|| self.fonts.first());
+        }
         self.fonts
             .iter()
-            .find(|f| f.glyph_id(ch).0 != 0)
+            .find(|f| can_outline(f, ch))
+            .or_else(|| self.fonts.iter().find(|f| f.glyph_id(ch).0 != 0))
             .or_else(|| self.fonts.first())
     }
 
@@ -173,10 +209,19 @@ pub(crate) fn blend_pixel(
     rgba[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
-fn candidate_font_paths() -> Vec<PathBuf> {
+fn can_outline(font: &FontVec, ch: char) -> bool {
+    let gid = font.glyph_id(ch);
+    if gid.0 == 0 {
+        return false;
+    }
+    font.outline_glyph(gid.with_scale_and_position(PxScale::from(24.0), ab_glyph::point(0.0, 0.0)))
+        .is_some()
+}
+
+fn candidate_font_paths() -> Vec<(PathBuf, u32)> {
     let mut paths = Vec::new();
     if let Ok(env_font) = std::env::var("IVR_FONT") {
-        paths.push(PathBuf::from(env_font));
+        paths.push((PathBuf::from(env_font), 0));
     }
 
     #[cfg(target_os = "android")]
@@ -188,7 +233,7 @@ fn candidate_font_paths() -> Vec<PathBuf> {
             "/system/fonts/DroidSansFallback.ttf",
             "/system/fonts/Roboto-Regular.ttf",
         ] {
-            paths.push(PathBuf::from(p));
+            paths.push((PathBuf::from(p), 0));
         }
     }
 
@@ -204,24 +249,72 @@ fn candidate_font_paths() -> Vec<PathBuf> {
             "segoeui.ttf",
             "arial.ttf",
         ] {
-            paths.push(dir.join(name));
+            paths.push((dir.join(name), 0));
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        // Ask fontconfig first if installed (handles NixOS /usr/share absence cleanly).
-        for query in ["sans-serif:lang=zh-cn", "sans-serif"] {
+        let parse_fc_line = |line: &str| -> Option<(PathBuf, u32)> {
+            let mut parts = line.trim().split('\t');
+            let file = parts.next()?.trim();
+            if file.is_empty() {
+                return None;
+            }
+            let lower = file.to_ascii_lowercase();
+            if !(lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc")) {
+                return None;
+            }
+            let idx = parts
+                .next()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            Some((PathBuf::from(file), idx))
+        };
+
+        // Prefer a crisp Latin sans-serif first, then CJK fonts with explicit charset=4e2d ('中').
+        for query in ["sans-serif", ":lang=zh-cn:charset=4e2d", "sans-serif:lang=zh-cn"] {
             if let Ok(output) = std::process::Command::new("fc-match")
-                .args(["-f", "%{file}", query])
+                .args(["-f", "%{file}\t%{index}\n", query])
                 .output()
             {
                 if output.status.success() {
-                    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !s.is_empty() {
-                        paths.push(PathBuf::from(s));
+                    if let Some(hit) = parse_fc_line(&String::from_utf8_lossy(&output.stdout)) {
+                        paths.push(hit);
                     }
                 }
+            }
+        }
+        // Enumerate all fontconfig CJK outline fonts so if the primary CJK match is an
+        // unsupported CFF2 variable font (e.g. NotoSansCJK-VF.otf.ttc), we cleanly fall back
+        // to another installed CJK outline font (static Noto CJK, WenQuanYi, Unifont, etc.).
+        if let Ok(output) = std::process::Command::new("fc-list")
+            .args([":lang=zh", "-f", "%{file}\t%{index}\n"])
+            .output()
+        {
+            if output.status.success() {
+                let mut cjk_list: Vec<(PathBuf, u32)> = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(parse_fc_line)
+                    .collect();
+                cjk_list.sort_by_key(|(p, idx)| {
+                    let s = p.to_string_lossy().to_ascii_lowercase();
+                    let prio = if s.contains("notosanscjk") && !s.contains("-vf") {
+                        0
+                    } else if s.contains("wqy") || s.contains("sourcehansans") {
+                        1
+                    } else if s.contains("notosanscjk") {
+                        2
+                    } else if s.contains("notoserifcjk") {
+                        3
+                    } else if s.contains("unifont") {
+                        4
+                    } else {
+                        5
+                    };
+                    (prio, s, *idx)
+                });
+                paths.extend(cjk_list);
             }
         }
         for p in [
@@ -233,7 +326,7 @@ fn candidate_font_paths() -> Vec<PathBuf> {
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
             "/run/current-system/sw/share/X11/fonts/DejaVuSans.ttf",
         ] {
-            paths.push(PathBuf::from(p));
+            paths.push((PathBuf::from(p), 0));
         }
     }
 
@@ -334,5 +427,21 @@ fn ascii_5x7(ch: char) -> [u8; 7] {
         '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
         ' ' => [0; 7],
         _ => [0x0E, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_system_fonts_smoke() {
+        let fs = FontSet::load_system();
+        eprintln!("loaded {} fonts, has_cjk={}", fs.fonts.len(), fs.has_cjk());
+        let mut rgba = vec![0u8; 256 * 64 * 4];
+        fs.draw_text(&mut rgba, 256, 64, "测试 Test 123", 10.0, 32.0, 28.0, [255, 255, 255, 255], TextAlign::Left);
+        let non_zero = rgba.iter().filter(|&&b| b > 0).count();
+        eprintln!("rasterized non-zero bytes: {non_zero}");
+        assert!(non_zero > 0);
     }
 }
