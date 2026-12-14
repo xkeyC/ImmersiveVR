@@ -7,7 +7,7 @@ ImmersiveVR is a **high-performance** real-time 2D-to-3D converter. It turns you
 By default, the PC estimates temporally stable metric depth with the **Pico recurrent FP16 model (1024×576)** and synthesizes both eyes with a **CUDA 3D scanline mesh renderer** (`--stereo-mode pico`), with legacy Depth-Anything-V2-Small + [iw3](https://github.com/nagadomi/nunif) mlbw_l2 still available (`--depth-model dav2s --stereo-mode iw3`). NVENC encodes directly from GPU memory (H.265 / AV1, including 10-bit HDR10).
 
 All clients are pure Rust with zero Unity dependency:
-- **Android OpenXR APK** (`ImmersiveVR-v0.0.2-android-openxr.apk`): native OpenXR + Vulkan + MediaCodec hardware decode + AAudio, recommended for high-resolution 4K and HDR10 streaming on PICO / Quest / Android XR.
+- **Android OpenXR APK** (`ImmersiveVR-v0.0.3-android-openxr.apk`): native OpenXR + Vulkan + MediaCodec hardware decode + AAudio, recommended for high-resolution 4K and HDR10 streaming on PICO / Quest / Android XR.
 - **WebXR browser client**: open in the headset browser with nothing to install.
 - **Native [PCVR client](#pcvr-client)** (`ivr-pcvr`): Rust + OpenXR + Vulkan for Windows and Linux, zero video encoding, works with SteamVR, VDXR, Pimax, Meta Link, Monado, WiVRn, and ALVR.
 
@@ -18,7 +18,7 @@ All clients are pure Rust with zero Unity dependency:
 - **HDR10 capture, encoding & display.** Automatically enables 10-bit HDR10 streaming when the PC display is in HDR mode, with calibratable ITU-R BT.2446 Method A PQ luminance mapping (min/max nits sliders 0–1000) and a one-click fixed BT.2390 HDR→SDR tone-mapping mode.
 - **Low latency & steady frame pacing.** Encoder tuning follows [Sunshine](https://github.com/LizardByte/Sunshine) with on-demand keyframes; VR panel includes a refresh-rate switcher (matches headset refresh rate by default, supports 30 / 60 / 120 / 144 / 240 Hz).
 - **Synchronized audio.** Low-latency PC audio streaming on both Windows (WASAPI) and Linux (PipeWire/PulseAudio), with optional automatic PC speaker mute while streaming (on by default).
-- **In-VR controls with persistence.** Adjust resolution (1080p / 1440p / 2160p), refresh rate, codec (H.265 / AV1), HDR toggle & brightness range, 3D strength, convergence, screen distance / size / curvature / height, passthrough opacity, and a 9-key numeric pad; all settings persist automatically.
+- **In-VR controls with persistence.** Adjust resolution (1080p / 1440p / 2160p), refresh rate, codec (H.265 / AV1), video bitrate (10–300 Mbps, default 100 Mbps), HDR toggle & brightness range, 3D strength, convergence, screen distance / size / curvature / height, passthrough opacity, and a 9-key numeric pad; all settings persist automatically.
 - **Passthrough.** Watch the virtual 3D screen in your real room where supported.
 
 ## Requirements
@@ -38,9 +38,9 @@ The programs, the models and the runtime libraries are published as three Releas
 
 | Release | File | Contents | Needed |
 |---|---|---|---|
-| [Programs v0.0.2](../../releases/tag/v0.0.2) | `ImmersiveVR-v0.0.2-windows-x64.zip` | Windows: `immersive-vr.exe` (streaming server) and `ivr-pcvr.exe` (native PCVR client) + VC++ runtime | Windows |
-| | `ImmersiveVR-v0.0.2-linux-x64.tar.gz` | Linux: `immersive-vr`, `ivr-kms-fd` (DRM/KMS helper), `ivr-pcvr` | Linux |
-| | `ImmersiveVR-v0.0.2-android-openxr.apk` | Standalone Android OpenXR APK (PICO / Quest / Android XR; recommended for 4K & HDR10) | Standalone headsets |
+| [Programs v0.0.3](../../releases/tag/v0.0.3) | `ImmersiveVR-v0.0.3-windows-x64.zip` | Windows: `immersive-vr.exe` (streaming server) and `ivr-pcvr.exe` (native PCVR client) + VC++ runtime | Windows |
+| | `ImmersiveVR-v0.0.3-linux-x64.tar.gz` | Linux: `immersive-vr`, `ivr-kms-fd` (DRM/KMS helper), `ivr-pcvr` | Linux |
+| | `ImmersiveVR-v0.0.3-android-openxr.apk` | Standalone Android OpenXR APK (PICO / Quest / Android XR; recommended for 4K & HDR10) | Standalone headsets |
 | [Models models-v0.0.2](../../releases/tag/models-v0.0.2) | `ImmersiveVR-models-v0.0.2.zip` | `models/depth/` (Pico `1024×576` & `770×434` FP16, Depth-Anything-V2-Small), `models/stereo/` (iw3 mlbw_l2) | Required |
 | [Runtime runtime-v0.0.2](../../releases/tag/runtime-v0.0.2) | `ImmersiveVR-runtime-v0.0.2-windows-x64.zip` | Windows `runtime/ort/`: ONNX Runtime 1.30.0 (CUDA 13), CUDA 13, cuDNN 9 | Windows required |
 | | `ImmersiveVR-runtime-tensorrt-v0.0.2-windows-x64.zip` | Windows `runtime/ort/`: TensorRT 10.16 (CUDA 13, RTX 20 / 30 / 40 / 50 series) | Windows recommended |
@@ -71,7 +71,7 @@ Pick one of the three modes:
 
 | Mode | PC start | Headset | Best for |
 |---|---|---|---|
-| **Native APK streaming (recommended)** | `immersive-vr` | Install & open `ImmersiveVR-v0.0.2-android-openxr.apk`, enter PC IP | High-resolution 4K, high refresh rate & HDR10 on PICO / Quest |
+| **Native APK streaming (recommended)** | `immersive-vr` | Install & open `ImmersiveVR-v0.0.3-android-openxr.apk`, enter PC IP | High-resolution 4K, high refresh rate & HDR10 on PICO / Quest |
 | **WebXR streaming** | `immersive-vr` | Open `https://<PC IP>:13256` in the headset browser | Zero-install quick start |
 | **Native PCVR** | `ivr-pcvr` | Through a PC OpenXR runtime (SteamVR, VDXR, Pimax, Meta Link, Monado, WiVRn, …) | PCVR headsets, no video encoding; see [PCVR client](#pcvr-client) |
 
@@ -117,7 +117,7 @@ The most useful options are below; run `immersive-vr.exe --help` for the full li
 |---|---|---|
 | `--resolution` | `1440` | Initial stream resolution (1080 / 1440 / 2160, never above the screen's) |
 | `--codec` | `hevc` | Initial codec: `hevc` or `av1` |
-| `--bitrate` | by resolution | Fixed bitrate in Mbit/s (default 40 / 60 / 100 for 1080p / 1440p / 2160p) |
+| `--bitrate` | `100` | Initial bitrate in Mbit/s (10–300; switchable live in the VR panel) |
 | `--fps` | `60` | Initial output frame rate (switchable in VR panel: 30 / 60 / 120 / 144 / 240 Hz) |
 | `--preset` | `1` | NVENC preset: 1 fastest and lowest latency, 7 best quality per bit |
 | `--depth-model` | `pico` | Depth model family: `pico` (default) or `dav2s` |

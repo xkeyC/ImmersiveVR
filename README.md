@@ -7,7 +7,7 @@ ImmersiveVR 是一个**高性能**的实时 2D 转 3D 方案：把 Windows / Lin
 PC 采集屏幕后默认使用 **Pico 循环时序 FP16 深度模型（1024×576）+ CUDA 3D 扫描线网格立体渲染**（也可切换传统的 Depth-Anything-V2-Small + [iw3](https://github.com/nagadomi/nunif) mlbw_l2），再用 NVENC 直接从显存编码（支持 H.265 / AV1 与 10-bit HDR10），通过局域网发给头显。
 
 三端客户端均基于纯 Rust（不再依赖 Unity）：
-- **Android OpenXR APK**（`ImmersiveVR-v0.0.2-android-openxr.apk`）：基于 OpenXR + Vulkan + MediaCodec 硬解 + AAudio，高分辨率与 HDR10 场景下体验优于浏览器，支持 PICO / Quest / Android XR。
+- **Android OpenXR APK**（`ImmersiveVR-v0.0.3-android-openxr.apk`）：基于 OpenXR + Vulkan + MediaCodec 硬解 + AAudio，高分辨率与 HDR10 场景下体验优于浏览器，支持 PICO / Quest / Android XR。
 - **WebXR 网页端**：头显浏览器打开即可观看，无需安装应用。
 - **原生 [PCVR 客户端](#pcvr-客户端)**（`ivr-pcvr`）：Rust + OpenXR + Vulkan，支持 Windows 与 Linux，不经过视频编码，可配合 SteamVR、VDXR、Pimax、Meta Link、Monado、WiVRn、ALVR 等运行时使用。
 
@@ -18,7 +18,7 @@ PC 采集屏幕后默认使用 **Pico 循环时序 FP16 深度模型（1024×576
 - **HDR10 采集、编码与显示**：PC 处于 HDR 模式时自动启用 10-bit HDR10 串流，OpenXR 客户端内置基于 ITU-R BT.2446 Method A 的可校准 PQ 亮度映射（支持手动调节最低 / 最高亮度 0–1000 nits），也可一键切换固定 BT.2390 的 HDR→SDR 色调映射。
 - **低延迟与稳帧**：编码参数参考 [Sunshine](https://github.com/LizardByte/Sunshine)，按需关键帧无周期性码率突增；支持 VR 面板切换采集刷新率（默认匹配头显当前刷新率，支持 30 / 60 / 120 / 144 / 240 Hz）。
 - **声音同步**：Windows（WASAPI）与 Linux（PipeWire/PulseAudio）均可把电脑声音低延迟同步到头显，支持串流时自动静音电脑扬声器（默认开启）。
-- **在 VR 里调整并持久化**：支持调节传输分辨率（1080p / 1440p / 2160p）、刷新率、编码（H.265 / AV1）、HDR 开关与亮度区间、立体强度、会聚、屏幕距离 / 宽度 / 曲率 / 高度、透视背景透明度、9 键数字键盘等；所有设置自动持久化。
+- **在 VR 里调整并持久化**：支持调节传输分辨率（1080p / 1440p / 2160p）、刷新率、编码（H.265 / AV1）、视频码率（10–300 Mbps，默认 100 Mbps）、HDR 开关与亮度区间、立体强度、会聚、屏幕距离 / 宽度 / 曲率 / 高度、透视背景透明度、9 键数字键盘等；所有设置自动持久化。
 - **透视**：设备支持时，可在真实房间环境中观看虚拟 3D 屏幕。
 
 ## 系统要求
@@ -38,9 +38,9 @@ PC 采集屏幕后默认使用 **Pico 循环时序 FP16 深度模型（1024×576
 
 | Release | 文件 | 内容 | 需要吗 |
 |---|---|---|---|
-| [程序 v0.0.2](../../releases/tag/v0.0.2) | `ImmersiveVR-v0.0.2-windows-x64.zip` | Windows：`immersive-vr.exe`（串流服务端）和 `ivr-pcvr.exe`（原生 PCVR 客户端）+ VC++ 运行库 | Windows 必需 |
-| | `ImmersiveVR-v0.0.2-linux-x64.tar.gz` | Linux：`immersive-vr`、`ivr-kms-fd`（DRM/KMS 零拷贝采集辅助程序）、`ivr-pcvr` | Linux 必需 |
-| | `ImmersiveVR-v0.0.2-android-openxr.apk` | 一体机原生 OpenXR APK 客户端（PICO / Quest / Android XR，高分辨率 + HDR10 推荐） | 一体机推荐 |
+| [程序 v0.0.3](../../releases/tag/v0.0.3) | `ImmersiveVR-v0.0.3-windows-x64.zip` | Windows：`immersive-vr.exe`（串流服务端）和 `ivr-pcvr.exe`（原生 PCVR 客户端）+ VC++ 运行库 | Windows 必需 |
+| | `ImmersiveVR-v0.0.3-linux-x64.tar.gz` | Linux：`immersive-vr`、`ivr-kms-fd`（DRM/KMS 零拷贝采集辅助程序）、`ivr-pcvr` | Linux 必需 |
+| | `ImmersiveVR-v0.0.3-android-openxr.apk` | 一体机原生 OpenXR APK 客户端（PICO / Quest / Android XR，高分辨率 + HDR10 推荐） | 一体机推荐 |
 | [模型 models-v0.0.2](../../releases/tag/models-v0.0.2) | `ImmersiveVR-models-v0.0.2.zip` | `models/depth/`（Pico `1024×576` & `770×434` FP16、Depth-Anything-V2-Small）、`models/stereo/`（iw3 mlbw_l2） | 必需 |
 | [运行库 runtime-v0.0.2](../../releases/tag/runtime-v0.0.2) | `ImmersiveVR-runtime-v0.0.2-windows-x64.zip` | Windows `runtime/ort/`：ONNX Runtime 1.30.0（CUDA 13）、CUDA 13、cuDNN 9 | Windows 必需 |
 | | `ImmersiveVR-runtime-tensorrt-v0.0.2-windows-x64.zip` | Windows `runtime/ort/`：TensorRT 10.16（CUDA 13，RTX 20 / 30 / 40 / 50 系列） | Windows 推荐 |
@@ -71,7 +71,7 @@ sudo setcap cap_sys_admin+ep ./ivr-kms-fd
 
 | 模式 | PC 端启动 | 头显端 | 适合 |
 |---|---|---|---|
-| **原生 APK 串流（推荐）** | `immersive-vr` | 安装并打开 `ImmersiveVR-v0.0.2-android-openxr.apk`，输入 PC IP 连接 | PICO / Quest 高分辨率（4K）、高刷与 HDR10 无线串流 |
+| **原生 APK 串流（推荐）** | `immersive-vr` | 安装并打开 `ImmersiveVR-v0.0.3-android-openxr.apk`，输入 PC IP 连接 | PICO / Quest 高分辨率（4K）、高刷与 HDR10 无线串流 |
 | **WebXR 网页串流** | `immersive-vr` | 在头显浏览器打开 `https://<PC IP>:13256` | 免安装快速体验 |
 | **原生 PCVR** | `ivr-pcvr` | 通过 PC 端 OpenXR 运行时（SteamVR、VDXR、Pimax、Meta Link、Monado、WiVRn 等） | PCVR 头显，画面不经过视频编码，见 [PCVR 客户端](#pcvr-客户端) |
 
@@ -117,7 +117,7 @@ serving on https://192.168.1.20:13256/
 |---|---|---|
 | `--resolution` | `1440` | 初始传输分辨率（1080 / 1440 / 2160，不超过屏幕分辨率） |
 | `--codec` | `hevc` | 初始编码：`hevc` 或 `av1` |
-| `--bitrate` | 按分辨率 | 固定码率（Mbit/s）。默认 1080p 40、1440p 60、2160p 100 |
+| `--bitrate` | `100` | 初始码率（Mbit/s，10–300；客户端面板可实时切换） |
 | `--fps` | `60` | 初始输出帧率（客户端面板可实时切换 30 / 60 / 120 / 144 / 240 Hz） |
 | `--preset` | `1` | NVENC 预设：1 速度最快、延迟最低，7 在相同码率下画质最好 |
 | `--depth-model` | `pico` | 深度模型族：`pico`（默认）或 `dav2s` |
