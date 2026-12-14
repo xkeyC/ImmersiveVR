@@ -92,6 +92,11 @@ impl Layout {
     }
 }
 
+/// Stream video bitrate range (Mbit/s).
+pub const MIN_BITRATE_MBPS: u32 = 10;
+pub const MAX_BITRATE_MBPS: u32 = 300;
+pub const DEFAULT_BITRATE_MBPS: u32 = 100;
+
 /// What a client can change while streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Settings {
@@ -106,6 +111,8 @@ pub struct Settings {
     pub mute_pc: bool,
     /// Target capture and stream frame rate (15..=240 Hz).
     pub fps: u32,
+    /// Target video bitrate in Mbit/s (10..=300, default 100).
+    pub bitrate: u32,
     /// Allow HDR capture & 10-bit PQ streaming when PC monitor is in HDR.
     pub hdr: bool,
     /// Manual HDR peak luminance calibration (0..=1000 nits).
@@ -123,6 +130,7 @@ pub struct SettingsUpdate {
     pub codec: Option<Codec>,
     pub mute_pc: Option<bool>,
     pub fps: Option<u32>,
+    pub bitrate: Option<u32>,
     pub hdr: Option<bool>,
     pub hdr_max_nits: Option<f32>,
     pub hdr_min_nits: Option<f32>,
@@ -203,6 +211,10 @@ impl Controls {
             settings.fps = fps;
         }
         settings.fps = settings.fps.clamp(15, 240);
+        if let Some(bitrate) = update.bitrate {
+            settings.bitrate = bitrate;
+        }
+        settings.bitrate = settings.bitrate.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS);
         if let Some(hdr) = update.hdr {
             settings.hdr = hdr;
         }
@@ -253,12 +265,8 @@ pub struct EncoderDefaults {
 }
 
 /// The default bitrate for an eye height (the frame carries two eyes), in Mbit/s.
-pub fn default_bitrate(eye_height: usize, _codec: Codec) -> u32 {
-    match eye_height {
-        0..=1080 => 40,
-        1081..=1440 => 60,
-        _ => 100,
-    }
+pub fn default_bitrate(_eye_height: usize, _codec: Codec) -> u32 {
+    DEFAULT_BITRATE_MBPS
 }
 
 /// Which mlbw_l2 level iw3 uses for a divergence (index into the loaded levels).
@@ -1165,6 +1173,7 @@ struct Active {
     resolution: usize,
     codec: Codec,
     fps: u32,
+    bitrate: u32,
     hdr: bool,
     source_hdr: bool,
     layout: Layout,
@@ -1390,8 +1399,14 @@ fn stream_frames(
         let source_hdr = latest.source_hdr();
         let want_hdr = settings.hdr && source_hdr && allow_hdr_stream;
         let stale = active.as_ref().is_none_or(|a| {
-            (a.resolution, a.codec, a.fps, a.hdr)
-                != (settings.resolution, settings.codec, settings.fps, want_hdr)
+            (a.resolution, a.codec, a.fps, a.bitrate, a.hdr)
+                != (
+                    settings.resolution,
+                    settings.codec,
+                    settings.fps,
+                    settings.bitrate,
+                    want_hdr,
+                )
         });
         if stale {
             // The old NVENC session closes before the new one opens.
@@ -1514,15 +1529,13 @@ impl StreamContext {
     ) -> Result<Active> {
         let layout = Layout::new(self.capture_size, settings.resolution);
         let fps = settings.fps.clamp(15, 240);
+        let bitrate = settings.bitrate.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS);
         let config = EncoderConfig {
             codec: settings.codec,
             width: layout.width,
             height: layout.height,
             fps,
-            bitrate_mbps: self
-                .defaults
-                .bitrate_mbps
-                .unwrap_or_else(|| default_bitrate(layout.left.height, settings.codec)),
+            bitrate_mbps: bitrate,
             preset: self.defaults.preset,
             hdr,
         };
@@ -1564,6 +1577,7 @@ impl StreamContext {
             resolution: settings.resolution,
             codec: settings.codec,
             fps,
+            bitrate,
             hdr,
             source_hdr,
             layout,
@@ -1636,6 +1650,7 @@ mod tests {
             codec: Codec::Hevc,
             mute_pc: true,
             fps: 60,
+            bitrate: DEFAULT_BITRATE_MBPS,
             hdr: true,
             hdr_max_nits: 1000.0,
             hdr_min_nits: 0.0,
@@ -1648,6 +1663,7 @@ mod tests {
             codec: Some(Codec::Av1),
             mute_pc: Some(false),
             fps: Some(120),
+            bitrate: Some(999),
             hdr: Some(false),
             hdr_max_nits: Some(800.0),
             hdr_min_nits: Some(20.0),
@@ -1659,13 +1675,15 @@ mod tests {
         assert_eq!(settings.codec, Codec::Av1);
         assert!(!settings.mute_pc);
         assert_eq!(settings.fps, 120);
+        assert_eq!(settings.bitrate, MAX_BITRATE_MBPS);
         assert!(!settings.hdr);
         assert_eq!(settings.hdr_max_nits, 800.0);
         assert_eq!(settings.hdr_min_nits, 20.0);
         assert_ne!(first, second);
-        let update: SettingsUpdate = serde_json::from_str(r#"{"codec":"hevc"}"#).unwrap();
+        let update: SettingsUpdate = serde_json::from_str(r#"{"codec":"hevc","bitrate":5}"#).unwrap();
         controls.apply(update);
         assert_eq!(controls.get().0.codec, Codec::Hevc);
+        assert_eq!(controls.get().0.bitrate, MIN_BITRATE_MBPS);
         // H.264 is gone: an old client's request is rejected.
         assert!(serde_json::from_str::<SettingsUpdate>(r#"{"codec":"h264"}"#).is_err());
     }

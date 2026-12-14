@@ -6,7 +6,9 @@
 
 use crate::font::{blend_pixel, FontSet, TextAlign};
 use crate::math::{rotate_y, to_xr_quat, to_xr_vec3};
-use crate::settings::{Language, StreamCodec, XrSettings};
+use crate::settings::{
+    Language, StreamCodec, XrSettings, MAX_BITRATE_MBPS, MIN_BITRATE_MBPS,
+};
 use glam::{Mat4, Quat, Vec3};
 use openxr as xr;
 
@@ -70,6 +72,7 @@ pub enum PanelAction {
     SetResolution(usize),
     SetFps(u32),
     SetCodec(StreamCodec),
+    SlideBitrate(u32), // 10..=300 Mbps
     ToggleHdr,
     SlideHdrMax(u32), // 0..=1000 nits
     SlideHdrMin(u32), // 0..=1000 nits
@@ -92,6 +95,7 @@ pub enum PanelAction {
 
 #[derive(Debug, Clone, Copy)]
 enum SliderKind {
+    Bitrate,
     Background,
     HdrMax,
     HdrMin,
@@ -204,6 +208,11 @@ impl Panel {
         if let Some((kind, tx, tw)) = b.slider {
             let along = ((hit.px - tx) / tw).clamp(0.0, 1.0);
             let action = match kind {
+                SliderKind::Bitrate => {
+                    let steps = ((MAX_BITRATE_MBPS - MIN_BITRATE_MBPS) / 10) as f32;
+                    let mbps = MIN_BITRATE_MBPS + (along * steps).round() as u32 * 10;
+                    PanelAction::SlideBitrate(mbps.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS))
+                }
                 SliderKind::Background => {
                     let pct = ((along * 20.0).round() * 5.0) as u32;
                     PanelAction::SlideBackground(pct.min(100))
@@ -524,6 +533,43 @@ impl Panel {
                 );
             }
             y += row;
+
+            // Streaming bitrate slider (10..=300 Mbps, 10 Mbps steps, default 100 Mbps)
+            self.fonts.draw_text(
+                &mut self.rgba,
+                PANEL_WIDTH,
+                PANEL_HEIGHT,
+                t("视频码率", "Bitrate"),
+                48.0,
+                y + 24.0,
+                29.0,
+                TEXT,
+                TextAlign::Left,
+            );
+            let bitrate_norm = ((settings.bitrate_mbps as f32 - MIN_BITRATE_MBPS as f32)
+                / (MAX_BITRATE_MBPS - MIN_BITRATE_MBPS) as f32)
+                .clamp(0.0, 1.0);
+            self.draw_slider(
+                "slide:bitrate",
+                SliderKind::Bitrate,
+                380.0,
+                y + 10.0,
+                520.0,
+                30.0,
+                bitrate_norm,
+            );
+            self.fonts.draw_text(
+                &mut self.rgba,
+                PANEL_WIDTH,
+                PANEL_HEIGHT,
+                &format!("{} Mbps", settings.bitrate_mbps),
+                1045.0,
+                y + 24.0,
+                29.0,
+                WHITE,
+                TextAlign::Center,
+            );
+            y += 58.0;
         } else if caps.supports_passthrough {
             self.fonts.draw_text(
                 &mut self.rgba,
@@ -795,7 +841,7 @@ impl Panel {
                 PanelAction::Step { key, dir: 1 },
                 false,
             );
-            y += 63.0;
+            y += 60.0;
         }
 
         // Passthrough background slider when passthrough is active
@@ -1163,6 +1209,12 @@ impl Panel {
             WHITE,
         );
         let action = match kind {
+            SliderKind::Bitrate => {
+                let mbps = MIN_BITRATE_MBPS
+                    + (value * ((MAX_BITRATE_MBPS - MIN_BITRATE_MBPS) / 10) as f32).round() as u32
+                        * 10;
+                PanelAction::SlideBitrate(mbps.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS))
+            }
             SliderKind::Background => PanelAction::SlideBackground((value * 100.0).round() as u32),
             SliderKind::HdrMax => PanelAction::SlideHdrMax((value * 1000.0).round() as u32),
             SliderKind::HdrMin => PanelAction::SlideHdrMin((value * 1000.0).round() as u32),
@@ -1200,6 +1252,13 @@ pub fn apply_settings_action(settings: &mut XrSettings, action: &PanelAction) ->
         PanelAction::SetCodec(codec) => {
             if settings.codec != codec {
                 settings.codec = codec;
+                return true;
+            }
+        }
+        PanelAction::SlideBitrate(mbps) => {
+            let v = mbps.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS);
+            if settings.bitrate_mbps != v {
+                settings.bitrate_mbps = v;
                 return true;
             }
         }

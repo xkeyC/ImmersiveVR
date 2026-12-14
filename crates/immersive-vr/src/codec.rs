@@ -17,6 +17,8 @@ pub struct Level {
     pub name: &'static str,
     /// NVENC's level value: `general_level_idc` (H.265), `seq_level_idx` (AV1).
     pub nvenc: u32,
+    /// NVENC tier value: `0` = Main tier, `1` = High tier (needed above 240 Mbps HEVC / 160 Mbps AV1).
+    pub tier: u32,
     /// The WebCodecs codec string, e.g. "hvc1.1.6.L153.B0".
     pub codec_string: String,
 }
@@ -49,17 +51,19 @@ impl Codec {
         let kbps = bitrate_mbps as u64 * 1000;
         match self {
             Codec::Hevc => {
-                // (name, general_level_idc, MaxLumaPs, MaxLumaSr, MaxBR kbit/s Main tier)
-                const LEVELS: &[(&str, u32, u64, u64, u64)] = &[
-                    ("4.1", 123, 2_228_224, 133_693_440, 20_000),
-                    ("5.0", 150, 8_912_896, 267_386_880, 25_000),
-                    ("5.1", 153, 8_912_896, 534_773_760, 40_000),
-                    ("5.2", 156, 8_912_896, 1_069_547_520, 60_000),
-                    ("6.0", 180, 35_651_584, 1_069_547_520, 60_000),
-                    ("6.1", 183, 35_651_584, 2_139_095_040, 120_000),
-                    ("6.2", 186, 35_651_584, 4_278_190_080, 240_000),
+                // (name, general_level_idc, tier (0=Main, 1=High), MaxLumaPs, MaxLumaSr, MaxBR kbit/s)
+                const LEVELS: &[(&str, u32, u32, u64, u64, u64)] = &[
+                    ("4.1", 123, 0, 2_228_224, 133_693_440, 20_000),
+                    ("5.0", 150, 0, 8_912_896, 267_386_880, 25_000),
+                    ("5.1", 153, 0, 8_912_896, 534_773_760, 40_000),
+                    ("5.2", 156, 0, 8_912_896, 1_069_547_520, 60_000),
+                    ("6.0", 180, 0, 35_651_584, 1_069_547_520, 60_000),
+                    ("6.1", 183, 0, 35_651_584, 2_139_095_040, 120_000),
+                    ("6.2", 186, 0, 35_651_584, 4_278_190_080, 240_000),
+                    ("6.1 High", 183, 1, 35_651_584, 2_139_095_040, 480_000),
+                    ("6.2 High", 186, 1, 35_651_584, 4_278_190_080, 800_000),
                 ];
-                let fits = |&&(_, _, max_ps, max_sr, max_br): &&(&str, u32, u64, u64, u64)| {
+                let fits = |&&(_, _, _, max_ps, max_sr, max_br): &&(&str, u32, u32, u64, u64, u64)| {
                     let side = ((8 * max_ps) as f64).sqrt() as u64;
                     samples <= max_ps
                         && w <= side
@@ -67,46 +71,55 @@ impl Codec {
                         && samples * rate <= max_sr
                         && kbps <= max_br
                 };
-                let &(name, idc, ..) = LEVELS.iter().find(fits).unwrap_or(LEVELS.last().unwrap());
+                let &(name, idc, tier, ..) =
+                    LEVELS.iter().find(fits).unwrap_or(LEVELS.last().unwrap());
+                let tier_ch = if tier == 0 { 'L' } else { 'H' };
                 let codec_string = if hdr_10bit {
-                    format!("hvc1.2.4.L{idc}.B0")
+                    format!("hvc1.2.4.{tier_ch}{idc}.B0")
                 } else {
-                    format!("hvc1.1.6.L{idc}.B0")
+                    format!("hvc1.1.6.{tier_ch}{idc}.B0")
                 };
                 Level {
                     name,
                     nvenc: idc,
+                    tier,
                     codec_string,
                 }
             }
             Codec::Av1 => {
-                // (name, seq_level_idx, MaxPicSize, MaxHSize, MaxVSize, MaxDisplayRate,
-                //  MaxBitrate kbit/s Main tier)
-                const LEVELS: &[(&str, u32, u64, u64, u64, u64, u64)] = &[
-                    ("4.0", 8, 2_228_224, 6144, 3456, 66_846_720, 12_000),
-                    ("4.1", 9, 2_228_224, 6144, 3456, 133_693_440, 20_000),
-                    ("5.0", 12, 8_912_896, 8192, 4352, 267_386_880, 30_000),
-                    ("5.1", 13, 8_912_896, 8192, 4352, 534_773_760, 40_000),
-                    ("5.2", 14, 8_912_896, 8192, 4352, 1_069_547_520, 60_000),
-                    ("5.3", 15, 8_912_896, 8192, 4352, 1_069_547_520, 60_000),
-                    ("6.0", 16, 35_651_584, 16_384, 8704, 1_069_547_520, 60_000),
-                    ("6.1", 17, 35_651_584, 16_384, 8704, 2_139_095_040, 100_000),
-                    ("6.2", 18, 35_651_584, 16_384, 8704, 4_278_190_080, 160_000),
+                // (name, seq_level_idx, tier (0=Main, 1=High), MaxPicSize, MaxHSize, MaxVSize,
+                //  MaxDisplayRate, MaxBitrate kbit/s)
+                type Av1Level = (&'static str, u32, u32, u64, u64, u64, u64, u64);
+                const LEVELS: &[Av1Level] = &[
+                    ("4.0", 8, 0, 2_228_224, 6144, 3456, 66_846_720, 12_000),
+                    ("4.1", 9, 0, 2_228_224, 6144, 3456, 133_693_440, 20_000),
+                    ("5.0", 12, 0, 8_912_896, 8192, 4352, 267_386_880, 30_000),
+                    ("5.1", 13, 0, 8_912_896, 8192, 4352, 534_773_760, 40_000),
+                    ("5.2", 14, 0, 8_912_896, 8192, 4352, 1_069_547_520, 60_000),
+                    ("5.3", 15, 0, 8_912_896, 8192, 4352, 1_069_547_520, 60_000),
+                    ("6.0", 16, 0, 35_651_584, 16_384, 8704, 1_069_547_520, 60_000),
+                    ("6.1", 17, 0, 35_651_584, 16_384, 8704, 2_139_095_040, 100_000),
+                    ("6.2", 18, 0, 35_651_584, 16_384, 8704, 4_278_190_080, 160_000),
+                    ("6.0 High", 16, 1, 35_651_584, 16_384, 8704, 1_069_547_520, 240_000),
+                    ("6.1 High", 17, 1, 35_651_584, 16_384, 8704, 2_139_095_040, 480_000),
+                    ("6.2 High", 18, 1, 35_651_584, 16_384, 8704, 4_278_190_080, 800_000),
                 ];
-                type Av1Level = (&'static str, u32, u64, u64, u64, u64, u64);
-                let fits = |&&(_, _, max_pic, max_w, max_h, max_rate, max_br): &&Av1Level| {
+                let fits = |&&(_, _, _, max_pic, max_w, max_h, max_rate, max_br): &&Av1Level| {
                     samples <= max_pic
                         && w <= max_w
                         && h <= max_h
                         && samples * rate <= max_rate
                         && kbps <= max_br
                 };
-                let &(name, idx, ..) = LEVELS.iter().find(fits).unwrap_or(LEVELS.last().unwrap());
+                let &(name, idx, tier, ..) =
+                    LEVELS.iter().find(fits).unwrap_or(LEVELS.last().unwrap());
                 let bits = if hdr_10bit { "10" } else { "08" };
+                let tier_ch = if tier == 0 { 'M' } else { 'H' };
                 Level {
                     name,
                     nvenc: idx,
-                    codec_string: format!("av01.0.{idx:02}M.{bits}"),
+                    tier,
+                    codec_string: format!("av01.0.{idx:02}{tier_ch}.{bits}"),
                 }
             }
         }
@@ -215,6 +228,13 @@ mod tests {
         assert_eq!(Codec::Av1.level(3840, 2480, 60, 80).name, "6.1");
         assert_eq!(Codec::Av1.level(3840, 2480, 60, 80).nvenc, 17);
         assert_eq!(Codec::Hevc.level(2560, 1760, 60, 30).nvenc, 153);
+        // 300 Mbps requires High tier (tier=1) for both HEVC and AV1.
+        let hevc_300 = Codec::Hevc.level_with_hdr(3840, 4320, 90, 300, true);
+        assert_eq!(hevc_300.tier, 1);
+        assert_eq!(hevc_300.codec_string, "hvc1.2.4.H183.B0");
+        let av1_300 = Codec::Av1.level_with_hdr(3840, 4320, 90, 300, true);
+        assert_eq!(av1_300.tier, 1);
+        assert_eq!(av1_300.codec_string, "av01.0.17H.10");
     }
 
     // H.265 NAL units: the type is in bits 1..7 of the first header byte.

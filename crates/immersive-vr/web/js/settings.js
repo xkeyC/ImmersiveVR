@@ -5,6 +5,7 @@ export const DEFAULTS = {
   convergence: 0.5,    // 0 = everything in front of the screen .. 0.5 = Pico auto screen plane .. 1 = behind
   resolution: 1440,
   codec: "hevc",
+  bitrate: 100,        // Mbit/s (10..300)
   distance: 2.5,       // m
   size: 2.4,           // screen width, m
   curvature: 0.3,      // 0 = flat .. 1 = cylinder around the viewer
@@ -24,7 +25,7 @@ const VERSION = 4;
 const RESET_ON_UPGRADE = ["divergence", "convergence"];
 
 /** Settings the server uses (sent to it on every change). */
-export const SERVER_KEYS = ["divergence", "convergence", "resolution", "codec", "mute_pc"];
+export const SERVER_KEYS = ["divergence", "convergence", "resolution", "codec", "bitrate", "mute_pc"];
 
 export const settings = { ...DEFAULTS };
 
@@ -65,6 +66,8 @@ export async function loadSettings() {
     }
     // H.264 was removed: an old choice becomes H.265.
     if (!["hevc", "av1"].includes(settings.codec)) settings.codec = DEFAULTS.codec;
+    if (!Number.isFinite(settings.bitrate)) settings.bitrate = DEFAULTS.bitrate;
+    settings.bitrate = Math.min(300, Math.max(10, Math.round(settings.bitrate)));
     if (upgraded) save();
   } catch (error) {
     console.warn("[ivr] settings storage unavailable", error);

@@ -51,6 +51,10 @@ impl Default for Language {
 
 /// Selectable capture frame rates in the VR panel (`0` = follow HMD refresh rate).
 pub const FPS_OPTIONS: [u32; 6] = [0, 30, 60, 120, 144, 240];
+/// Selectable streaming video bitrate bounds in Mbit/s.
+pub const MIN_BITRATE_MBPS: u32 = 10;
+pub const MAX_BITRATE_MBPS: u32 = 300;
+pub const DEFAULT_BITRATE_MBPS: u32 = 100;
 
 /// All user-adjustable VR & 3D settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,6 +70,8 @@ pub struct XrSettings {
     pub fps: u32,
     /// Video codec (only used in streaming / APK mode).
     pub codec: StreamCodec,
+    /// Target streaming video bitrate in Mbit/s (10..=300, default 100; APK mode).
+    pub bitrate_mbps: u32,
     /// Allow HDR capture & 10-bit PQ streaming when PC monitor is in HDR; off = SDR tone-mapping.
     pub hdr: bool,
     /// Manual HDR peak luminance calibration (0 ..= 1000 nits).
@@ -104,6 +110,7 @@ impl Default for XrSettings {
             resolution: 1440,
             fps: 0,
             codec: StreamCodec::Hevc,
+            bitrate_mbps: DEFAULT_BITRATE_MBPS,
             hdr: true,
             hdr_max_nits: 400.0,
             hdr_min_nits: 0.0,
@@ -135,6 +142,7 @@ impl XrSettings {
         if !FPS_OPTIONS.contains(&self.fps) {
             self.fps = 0;
         }
+        self.bitrate_mbps = self.bitrate_mbps.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS);
         self.hdr_max_nits = if self.hdr_max_nits.is_finite() {
             self.hdr_max_nits.clamp(0.0, 1000.0)
         } else {
@@ -248,6 +256,7 @@ mod tests {
         s.resolution = 2160;
         s.fps = 120;
         s.codec = StreamCodec::Av1;
+        s.bitrate_mbps = 220;
         s.hdr = false;
         s.hdr_max_nits = 720.0;
         s.hdr_min_nits = 30.0;

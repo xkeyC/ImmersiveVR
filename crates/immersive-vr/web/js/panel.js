@@ -9,10 +9,11 @@ import { CODEC_LABELS, stream } from "./stream.js";
 import { audio } from "./audio.js";
 import { app, t } from "./ui.js";
 
-const PANEL_PX = [1280, 1040];
-const PANEL_M = [0.8, 0.65];
+const PANEL_PX = [1280, 1120];
+const PANEL_M = [0.8, 0.70];
 
 const STEPPERS = [
+  { key: "bitrate", label: t("视频码率", "Bitrate"), step: 10, min: 10, max: 300, format: (v) => `${Math.round(v)} Mbps` },
   { key: "divergence", label: t("立体强度", "3D strength"), step: 0.1, min: 0, max: 10, format: (v) => `${v.toFixed(1)} %` },
   { key: "convergence", label: t("会聚（出屏 ↔ 入屏）", "Convergence"), step: 0.05, min: 0, max: 1, format: (v) => v.toFixed(2) },
   { key: "distance", label: t("屏幕距离", "Distance"), step: 0.25, min: 0.75, max: 8, format: (v) => `${v.toFixed(2)} m` },

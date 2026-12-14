@@ -148,7 +148,7 @@ impl Encoder {
                 // SAFETY: the union member for the codec chosen above.
                 let hevc = unsafe { &mut encode.encodeCodecConfig.hevcConfig };
                 hevc.level = level.nvenc;
-                hevc.tier = 0;
+                hevc.tier = level.tier;
                 hevc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
                 if config.hdr {
                     hevc.set_pixelBitDepthMinus8(2);
@@ -168,7 +168,7 @@ impl Encoder {
                 // SAFETY: as above.
                 let av1 = unsafe { &mut encode.encodeCodecConfig.av1Config };
                 av1.level = level.nvenc;
-                av1.tier = 0;
+                av1.tier = level.tier;
                 av1.idrPeriod = NVENC_INFINITE_GOPLENGTH;
                 if config.hdr {
                     av1.set_inputPixelBitDepthMinus8(2);

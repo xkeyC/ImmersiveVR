@@ -1001,6 +1001,7 @@ where
             s.resolution,
             eff_fps,
             s.codec,
+            s.bitrate_mbps,
             s.mute_pc,
             s.hdr,
             s.hdr_max_nits.to_bits(),
@@ -1301,6 +1302,7 @@ where
         let mut settings_dirty = false;
         let mut discrete_setting_changed = false;
         let mut slider_dragging = false;
+        let mut bitrate_slider_dragging = false;
 
         // Handle long-press Grip screen drag (yaw + height from controller aim, distance/width from thumbstick)
         let dragging_ray = input_frame
@@ -1375,7 +1377,8 @@ where
                 if let Some((_id, action)) = panel.hit_action(hit) {
                     let is_slider = matches!(
                         action,
-                        PanelAction::SlideBackground(_)
+                        PanelAction::SlideBitrate(_)
+                            | PanelAction::SlideBackground(_)
                             | PanelAction::SlideHdrMax(_)
                             | PanelAction::SlideHdrMin(_)
                     );
@@ -1384,6 +1387,9 @@ where
                     }
                     if is_slider {
                         slider_dragging = true;
+                        if matches!(action, PanelAction::SlideBitrate(_)) {
+                            bitrate_slider_dragging = true;
+                        }
                     } else {
                         tracing::info!(?action, "panel action");
                     }
@@ -1454,15 +1460,6 @@ where
                 settings_save_pending = true;
                 last_settings_dirty_at = Instant::now();
             }
-            let eff_fps = settings.effective_fps(active_refresh_hz);
-            let srv_key = server_settings_key(&settings, eff_fps);
-            if srv_key != last_sent_server_settings
-                && (!slider_dragging || last_server_send_at.elapsed().as_millis() >= 60)
-            {
-                last_sent_server_settings = srv_key;
-                last_server_send_at = Instant::now();
-                source.on_settings_changed(&settings, eff_fps);
-            }
             panel.dirty = true;
         } else if settings_save_pending
             && active_drag.is_none()
@@ -1470,6 +1467,19 @@ where
         {
             settings.save(&config.settings_path);
             settings_save_pending = false;
+        }
+
+        // Push server settings updates. While dragging the bitrate slider, defer sending until
+        // trigger release so NVENC only restarts once at the final chosen bitrate.
+        let eff_fps = settings.effective_fps(active_refresh_hz);
+        let srv_key = server_settings_key(&settings, eff_fps);
+        if srv_key != last_sent_server_settings
+            && !bitrate_slider_dragging
+            && (!slider_dragging || last_server_send_at.elapsed().as_millis() >= 60)
+        {
+            last_sent_server_settings = srv_key;
+            last_server_send_at = Instant::now();
+            source.on_settings_changed(&settings, eff_fps);
         }
 
         // 5. Decide whether to display screen via compositor layer or curved projection mesh.

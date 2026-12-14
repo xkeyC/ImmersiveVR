@@ -40,9 +40,9 @@ struct Args {
     /// Initial codec; clients can change it.
     #[arg(long, value_enum, default_value_t = CodecArg::Hevc)]
     codec: CodecArg,
-    /// Fixed video bitrate in Mbit/s; by default it follows resolution and codec.
-    #[arg(long)]
-    bitrate: Option<u32>,
+    /// Initial video bitrate in Mbit/s (10..=300; clients can change it).
+    #[arg(long, default_value_t = pipeline::DEFAULT_BITRATE_MBPS)]
+    bitrate: u32,
     /// NVENC preset: 1 (fastest encode, least latency; Sunshine's default)
     /// ..= 7 (best quality per bit). At 4K, presets up to 4 also split each
     /// frame across the GPU's encoders where it has more than one.
@@ -215,6 +215,7 @@ fn main() -> Result<()> {
         codec: args.codec.into(),
         mute_pc: args.mute_pc,
         fps: args.fps,
+        bitrate: args.bitrate,
         hdr: true,
         hdr_max_nits: 400.0,
         hdr_min_nits: 0.0,
@@ -243,7 +244,7 @@ fn main() -> Result<()> {
         output: pipeline::Output::Stream {
             encoder: pipeline::EncoderDefaults {
                 fps: args.fps,
-                bitrate_mbps: args.bitrate,
+                bitrate_mbps: Some(args.bitrate),
                 preset: args.preset,
             },
             chunks: chunks.clone(),

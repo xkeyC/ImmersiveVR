@@ -35,6 +35,8 @@ pub struct ServerSettingsEcho {
     #[serde(default)]
     pub fps: u32,
     #[serde(default)]
+    pub bitrate: u32,
+    #[serde(default)]
     pub hdr: bool,
     #[serde(default)]
     pub hdr_max_nits: f32,
@@ -82,6 +84,7 @@ pub struct ClientSettingsMsg {
     pub codec: StreamCodec,
     pub mute_pc: bool,
     pub fps: u32,
+    pub bitrate: u32,
     pub hdr: bool,
     pub hdr_max_nits: f32,
     pub hdr_min_nits: f32,
